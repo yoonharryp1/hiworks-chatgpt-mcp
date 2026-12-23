@@ -4,7 +4,7 @@ ChatGPT에서 내 하이웍스 받은 메일함을 검색하고 읽는 개인용
 하이웍스나 OpenAI의 공식 제품이 아닙니다.
 
 ```
-ChatGPT ── OpenAI Secure MCP Tunnel ── 내 컴퓨터(이 서버) ── 하이웍스 POP3/SMTP
+ChatGPT 데스크톱 앱 · Codex ── 내 컴퓨터(이 서버) ── 하이웍스 POP3/SMTP
 ```
 
 서버는 내 컴퓨터에서만 실행되고 인터넷에 포트를 열지 않습니다.
@@ -18,14 +18,58 @@ ChatGPT ── OpenAI Secure MCP Tunnel ── 내 컴퓨터(이 서버) ── 
 | `fetch` | 메일 본문과 첨부파일 이름 읽기 |
 | `send_mail` | 메일 발송. **기본으로 꺼져 있음** |
 
-## 준비
+## 연결하기 (ChatGPT 데스크톱 앱 · Codex)
+
+이 저장소를 내려받아 그 폴더를 ChatGPT 데스크톱 앱의 Codex나 Codex CLI로 열고 이렇게 말하세요.
+
+> 하이웍스 연결해줘
+
+GPT가 내 컴퓨터에 맞는 명령을 알려 주고 단계별로 안내합니다. 직접 하려면 이 폴더의 터미널에서 실행하세요.
+
+macOS:
+
+```bash
+python3 hiworks_mail_mcp.py setup
+```
+
+Windows:
+
+```bash
+py hiworks_mail_mcp.py setup
+```
+
+메일 주소와 비밀번호를 입력하면 접속을 확인하고 앱에 등록합니다. 끝나면 앱을 완전히 종료했다가 다시 열고, 새 대화에서 "하이웍스 최근 메일 5개 보여줘"라고 해 보세요.
+
+필요한 것:
 
 - Python 3.9 이상 (추가로 설치할 Python 패키지 없음)
-- 하이웍스 설정에서 POP3/SMTP 사용 허용
+- 하이웍스 메일 환경설정에서 POP3/SMTP 사용 허용
+- Codex를 쓸 수 있는 ChatGPT 계정
+
+비밀번호는 GPT 대화창이 아니라 **터미널에만** 입력하세요. macOS 키체인이나 Windows 자격 증명 관리자에 저장됩니다.
+그 밖의 운영체제에서는 `setup`을 쓸 수 없고 `HIWORKS_PASSWORD` 환경 변수를 사용해야 합니다.
+
+이 폴더를 옮기거나 지우면 연결이 끊어집니다. 옮긴 뒤에는 `setup`을 다시 실행하세요.
+
+## 발송 켜기
+
+허용할 도메인을 붙여 `setup`을 다시 실행하면 `send_mail`이 나타납니다.
+
+```bash
+python3 hiworks_mail_mcp.py setup --allow-send-to example.com
+```
+
+웹용 터널에서는 `--mcp-command` 안의 `serve` 뒤에 같은 옵션을 붙입니다.
+
+여러 도메인은 옵션을 반복하고, `--allow-send-to '*'`는 모든 주소를 허용합니다.
+숨은 참조와 첨부파일 발송은 지원하지 않습니다.
+
+## ChatGPT 웹에서 쓰기 (고급)
+
+웹의 ChatGPT는 내 컴퓨터의 설정을 읽지 못하므로 OpenAI Secure MCP Tunnel이 필요합니다. 아래는 macOS 기준입니다.
+
 - 사용자 지정 MCP 서버를 추가할 수 있는 ChatGPT 계정. 요금제와 관리자 설정에 따라 메뉴가 없을 수 있습니다.
 - [OpenAI Platform의 터널](https://platform.openai.com/settings/organization/tunnels)과 Tunnels **Read + Use** 권한만 가진 API 키
-
-## 설치
 
 아래의 `me@example.com`, 경로, 터널 ID는 자기 것으로 바꾸세요. 경로에는 공백이 없는 편이 안전합니다.
 
@@ -71,19 +115,6 @@ ChatGPT ── OpenAI Secure MCP Tunnel ── 내 컴퓨터(이 서버) ── 
 
 `tunnel-client run`이 켜져 있는 동안에만 ChatGPT가 메일을 조회할 수 있습니다.
 
-macOS가 아니면 `login` 대신 `HIWORKS_PASSWORD` 환경 변수를 사용합니다.
-
-## 발송 켜기
-
-5번의 `--mcp-command` 안에 허용할 도메인을 적으면 `send_mail`이 나타납니다.
-
-```
-... serve --user me@example.com --allow-send-to example.com
-```
-
-여러 도메인은 옵션을 반복하고, `--allow-send-to '*'`는 모든 주소를 허용합니다.
-숨은 참조와 첨부파일 발송은 지원하지 않습니다.
-
 ## 보안
 
 - 접속하는 메일 서버는 `pop3s.hiworks.com:995`와 `smtps.hiworks.com:465`로 고정되어 있고 TLS 인증서를 검증합니다.
@@ -96,7 +127,7 @@ macOS가 아니면 `login` 대신 `HIWORKS_PASSWORD` 환경 변수를 사용합�
 - **조회한 메일 내용은 OpenAI로 전송됩니다.** 회사 메일이라면 사내 보안 규정을 먼저 확인하세요.
 - **이 서버에는 사용자 구분이 없습니다.** 연결한 플러그인이나 터널을 다른 사람과 공유하면 그 사람도 내 메일을 읽을 수 있습니다. 워크스페이스에 게시하지 마세요.
 - 메일 속 악성 지시문(프롬프트 인젝션)을 완전히 막을 수는 없습니다. 발송은 꼭 필요할 때만, 좁은 도메인으로 켜고 매번 내용을 확인하세요.
-- 키체인에 저장한 비밀번호는 같은 macOS 계정으로 실행되는 다른 프로그램도 읽을 수 있습니다.
+- 저장한 비밀번호는 같은 컴퓨터 계정으로 실행되는 다른 프로그램도 읽을 수 있습니다.
 
 ## 한계
 
@@ -112,7 +143,9 @@ macOS가 아니면 `login` 대신 `HIWORKS_PASSWORD` 환경 변수를 사용합�
 python3 -m unittest discover -s tests
 ```
 
-## 비밀번호 삭제
+## 연결 해제
+
+앱 등록과 저장된 비밀번호를 함께 지웁니다.
 
 ```bash
 python3 hiworks_mail_mcp.py logout --user me@example.com

@@ -7,14 +7,17 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import poplib
 import re
 import smtplib
+import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
@@ -23,11 +26,13 @@ from email.header import decode_header
 from email.message import EmailMessage, Message
 from email.utils import formatdate, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
+from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 POP3_HOST, POP3_PORT = "pop3s.hiworks.com", 995
 SMTP_HOST, SMTP_PORT = "smtps.hiworks.com", 465
 KEYCHAIN_SERVICE = "hiworks-chatgpt-mcp"
+CODEX_SERVER = "hiworks_mail"  # ChatGPT 데스크톱 앱·Codex 설정에 등록할 이름
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 KST = timezone(timedelta(hours=9))
@@ -201,7 +206,8 @@ class Mailbox:
             pop = poplib.POP3_SSL(POP3_HOST, POP3_PORT, timeout=TIMEOUT,
                                   context=ssl.create_default_context())
         except ssl.SSLCertVerificationError:
-            raise UserError("메일 서버 인증서를 확인할 수 없어 접속을 중단했습니다.")
+            raise UserError("메일 서버 인증서를 확인할 수 없어 접속을 중단했습니다. macOS에서 python.org "
+                            "설치판을 쓴다면 'Install Certificates.command'를 먼저 실행하세요.")
         except (OSError, poplib.error_proto):
             raise UserError("하이웍스 POP3 서버에 접속하지 못했습니다.")
         try:
@@ -554,58 +560,265 @@ class Server:
                 sink.flush()
 
 
-# ---------------------------------------------------------------- 명령줄
+# ---------------------------------------------------------------- 비밀번호 저장
+
+def _windows_credentials():
+    import ctypes
+    from ctypes import wintypes
+
+    class Credential(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+                    ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                    ("LastWritten", wintypes.FILETIME), ("BlobSize", wintypes.DWORD),
+                    ("Blob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wintypes.DWORD),
+                    ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
+                    ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
+
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    pointer = ctypes.POINTER(Credential)
+    api.CredWriteW.argtypes = [pointer, wintypes.DWORD]
+    api.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                              ctypes.POINTER(pointer)]
+    api.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    api.CredFree.argtypes = [ctypes.c_void_p]
+    api.CredFree.restype = None
+    for function in (api.CredWriteW, api.CredReadW, api.CredDeleteW):
+        function.restype = wintypes.BOOL
+    return ctypes, api, Credential, pointer
+
+
+def windows_store(user: str, password: str):
+    ctypes, api, Credential, _ = _windows_credentials()
+    raw = password.encode("utf-8")
+    blob = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    item = Credential(Type=1, TargetName=f"{KEYCHAIN_SERVICE}:{user}", BlobSize=len(raw),
+                      Blob=ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte)),
+                      Persist=2, UserName=user)  # 일반 자격 증명, 이 컴퓨터에만 저장
+    if not api.CredWriteW(ctypes.byref(item), 0):
+        raise UserError(f"Windows 자격 증명 저장에 실패했습니다(오류 {ctypes.get_last_error()}).")
+
+
+def windows_load(user: str) -> str | None:
+    ctypes, api, _, pointer = _windows_credentials()
+    found = pointer()
+    if not api.CredReadW(f"{KEYCHAIN_SERVICE}:{user}", 1, 0, ctypes.byref(found)):
+        return None
+    try:
+        return ctypes.string_at(found.contents.Blob, found.contents.BlobSize).decode("utf-8")
+    finally:
+        api.CredFree(found)
+
+
+def windows_delete(user: str) -> bool:
+    _, api, _, _ = _windows_credentials()
+    return bool(api.CredDeleteW(f"{KEYCHAIN_SERVICE}:{user}", 1, 0))
+
+
+def _security(*args, **options):
+    return subprocess.run(["/usr/bin/security", *args], **options)
+
+
+def store_password(user: str):
+    """비밀번호를 사용자에게 직접 물어 운영체제 보관함에 저장한다."""
+    if sys.platform == "darwin":
+        print("비밀번호를 두 번 입력하세요. 입력해도 화면에는 아무것도 보이지 않습니다.\n"
+              "(아래 영어 안내는 macOS 키체인이 표시하는 것입니다)", flush=True)
+        # -w를 값 없이 마지막에 두면 security가 직접 물어봐서 명령 인자에 남지 않는다.
+        if _security("add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", user,
+                     "-w").returncode:
+            raise UserError("비밀번호를 저장하지 못했습니다. 두 번 똑같이 입력했는지 확인하세요.")
+    elif sys.platform == "win32":
+        password = getpass.getpass("비밀번호(화면에 보이지 않음): ")
+        if not password:
+            raise UserError("비밀번호가 비어 있습니다.")
+        windows_store(user, password)
+    else:
+        raise UserError("이 운영체제에서는 비밀번호 저장을 지원하지 않습니다. "
+                        "HIWORKS_PASSWORD 환경 변수를 쓰세요.")
+
 
 def load_password(user: str) -> str:
     password = os.environ.pop("HIWORKS_PASSWORD", "")
-    if password:
-        return password
+    if not password and sys.platform == "darwin":
+        found = _security("find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", user, "-w",
+                          capture_output=True, text=True)
+        password = found.stdout.rstrip("\n") if found.returncode == 0 else ""
+    elif not password and sys.platform == "win32":
+        password = windows_load(user) or ""
+    if not password:
+        raise UserError("저장된 비밀번호가 없습니다. setup 명령을 먼저 실행하세요. macOS와 Windows가 "
+                        "아니면 HIWORKS_PASSWORD 환경 변수를 쓰세요.")
+    return password
+
+
+def delete_password(user: str) -> bool:
     if sys.platform == "darwin":
-        found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s",
-                                KEYCHAIN_SERVICE, "-a", user, "-w"],
-                               capture_output=True, text=True)
-        if found.returncode == 0:
-            return found.stdout.rstrip("\n")
-    raise UserError("저장된 비밀번호가 없습니다. macOS는 login 명령으로 저장하고, "
-                    "그 밖의 환경은 HIWORKS_PASSWORD 환경 변수를 쓰세요.")
+        return _security("delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", user,
+                         capture_output=True).returncode == 0
+    return sys.platform == "win32" and windows_delete(user)
+
+
+# ---------------------------------------------------------------- ChatGPT 앱·Codex 등록
+
+def codex_config() -> Path:
+    home = os.environ.get("CODEX_HOME")
+    return (Path(home) if home else Path.home() / ".codex") / "config.toml"
+
+
+def without_server(text: str) -> str:
+    """우리 서버의 표만 빼고 나머지 설정은 글자 그대로 둔다."""
+    kept, ours = [], False
+    for line in text.splitlines(keepends=True):
+        found = re.match(r"\s*\[\[?\s*([^\]]+?)\s*\]", line)
+        if found:
+            name = re.sub(r"[\s\"']", "", found.group(1))
+            table = f"mcp_servers.{CODEX_SERVER}"
+            ours = name == table or name.startswith(table + ".")
+        if not ours:
+            kept.append(line)
+    return "".join(kept)
+
+
+def server_table(user: str, allow_send_to: list[str], scan_limit: int) -> str:
+    args = [str(Path(__file__).resolve()), "serve", "--user", user]
+    if scan_limit != 500:
+        args += ["--scan-limit", str(scan_limit)]
+    for domain in allow_send_to:
+        args += ["--allow-send-to", domain]
+    quote = lambda value: json.dumps(value, ensure_ascii=False)  # TOML 기본 문자열과 호환
+    return (f"[mcp_servers.{CODEX_SERVER}]\n"
+            f"command = {quote(sys.executable)}\n"
+            f"args = [{', '.join(map(quote, args))}]\n"
+            'default_tools_approval_mode = "writes"\n'  # 발송은 매번 승인받는다.
+            "tool_timeout_sec = 90\n")
+
+
+def write_config(path: Path, text: str):
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10 이하
+        pass
+    else:
+        try:
+            tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            raise UserError(f"설정 파일 형식에 문제가 있어 고치지 않았습니다: {path}")
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix="config.toml.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as file:
+            file.write(text)
+        if path.exists():
+            shutil.copymode(path, temporary)
+            shutil.copy2(path, path.with_name("config.toml.hiworks-backup"))
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def read_config(path: Path) -> str:
+    try:
+        with open(path, encoding="utf-8", newline="") as file:
+            return file.read()
+    except FileNotFoundError:
+        return ""
+    except UnicodeDecodeError:
+        raise UserError(f"설정 파일을 읽을 수 없어 고치지 않았습니다: {path}")
+
+
+def register(user: str, allow_send_to: list[str], scan_limit: int) -> Path:
+    path = codex_config()
+    rest = without_server(read_config(path)).rstrip()
+    write_config(path, (rest + "\n\n" if rest else "") + server_table(user, allow_send_to, scan_limit))
+    return path
+
+
+def unregister() -> bool:
+    path = codex_config()
+    before = read_config(path)
+    after = without_server(before)
+    if after != before:
+        write_config(path, after)
+    return after != before
+
+
+# ---------------------------------------------------------------- 명령줄
+
+def setup(user: str | None, allow_send_to: list[str], scan_limit: int):
+    print("하이웍스 메일을 ChatGPT 데스크톱 앱(Codex)에 연결합니다.\n\n"
+          "[1/3] 하이웍스 준비\n"
+          "  하이웍스 메일 환경설정에서 POP3/SMTP를 '사용함'으로 바꿔 주세요.\n"
+          "  메뉴가 없으면 회사의 하이웍스 관리자에게 문의하세요.\n"
+          "  조회한 메일 내용은 OpenAI로 전송되니 회사 보안 규정도 확인하세요.\n")
+    while not user:
+        typed = input("하이웍스 메일 주소: ").strip()
+        user = typed if ADDRESS.fullmatch(typed) else None
+        if not user:
+            print("메일 주소 형식이 아닙니다. 예: me@example.com")
+    print("\n[2/3] 로그인")
+    for attempt in range(3):
+        try:
+            store_password(user)
+            count = Mailbox(user, load_password(user)).count()
+            break
+        except UserError as error:
+            print(f"\n{error}\n")
+            if attempt == 2:
+                delete_password(user)
+                raise UserError("연결하지 않고 끝냈습니다. 문제를 해결한 뒤 다시 실행하세요.")
+    print(f"접속 성공: 받은 메일 {count}통\n\n[3/3] ChatGPT 앱에 등록")
+    print(f"등록 완료: {register(user, allow_send_to, scan_limit)}\n\n"
+          "이제 ChatGPT 앱(또는 Codex)을 완전히 종료했다가 다시 열고,\n"
+          "새 대화에서 '하이웍스 최근 메일 5개 보여줘'라고 해 보세요.\n"
+          "이 폴더를 옮기거나 지우면 연결이 끊어집니다. 옮겼다면 setup을 다시 실행하세요.")
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="ChatGPT용 하이웍스 메일 MCP 서버")
-    parser.add_argument("command", choices=("login", "logout", "check", "serve"))
-    parser.add_argument("--user", required=True, help="하이웍스 메일 주소")
+    parser.add_argument("command", choices=("setup", "login", "logout", "check", "serve"),
+                        help="setup: 처음 연결 / login: 비밀번호만 저장 / logout: 연결과 비밀번호 삭제 / "
+                             "check: 접속 확인 / serve: MCP 서버 실행")
+    parser.add_argument("--user", help="하이웍스 메일 주소")
     parser.add_argument("--scan-limit", type=int, default=500, help="검색할 최근 메일 수 (기본 500)")
     parser.add_argument("--allow-send-to", action="append", default=[], metavar="DOMAIN",
                         help="발송을 허용할 도메인. 여러 번 지정 가능, '*'는 전체. 없으면 발송 기능이 꺼진다")
     args = parser.parse_args(argv)
-    if not ADDRESS.fullmatch(args.user):
+    if args.user is None and args.command != "setup":
+        parser.error("--user에 메일 주소를 넣으세요.")
+    if args.user is not None and not ADDRESS.fullmatch(args.user):
         parser.error("--user에는 메일 주소를 넣으세요.")
     if args.scan_limit < 1:
         parser.error("--scan-limit은 1 이상이어야 합니다.")
     try:
-        if args.command in ("login", "logout"):
-            if sys.platform != "darwin":
-                raise UserError("login/logout은 macOS 키체인에서만 쓸 수 있습니다.")
-            base = ["-s", KEYCHAIN_SERVICE, "-a", args.user]
-            # -w를 값 없이 마지막에 두면 security가 직접 비밀번호를 물어본다.
-            command = (["add-generic-password", "-U", *base, "-w"] if args.command == "login"
-                       else ["delete-generic-password", *base])
-            return subprocess.run(["/usr/bin/security", *command],
-                                  stdout=subprocess.DEVNULL).returncode
-        password = load_password(args.user)
-        mailbox = Mailbox(args.user, password, args.scan_limit)
-        if args.command == "check":
-            print(f"접속 성공: 받은 메일 {mailbox.count()}통")
-            return 0
-        sender = Sender(args.user, password, args.allow_send_to) if args.allow_send_to else None
-        Server(mailbox, sender).serve(sys.stdin.buffer, sys.stdout.buffer)
+        if args.command == "setup":
+            if not sys.stdin.isatty():
+                raise UserError("setup은 비밀번호를 직접 입력해야 하므로 사용자가 자기 터미널에서 실행해야 합니다.")
+            setup(args.user, args.allow_send_to, args.scan_limit)
+        elif args.command == "login":
+            store_password(args.user)
+            print("비밀번호를 저장했습니다.")
+        elif args.command == "logout":
+            print("앱 등록 삭제:", "완료" if unregister() else "등록된 것이 없음")
+            print("비밀번호 삭제:", "완료" if delete_password(args.user) else "저장된 것이 없음")
+        elif args.command == "check":
+            print(f"접속 성공: 받은 메일 {Mailbox(args.user, load_password(args.user)).count()}통")
+        else:
+            password = load_password(args.user)
+            sender = Sender(args.user, password, args.allow_send_to) if args.allow_send_to else None
+            Server(Mailbox(args.user, password, args.scan_limit), sender).serve(
+                sys.stdin.buffer, sys.stdout.buffer)
         return 0
     except UserError as error:
         print(error, file=sys.stderr)
         return 1
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
+        print("\n중단했습니다.", file=sys.stderr)
         return 130
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")  # 한글을 못 쓰는 콘솔에서도 멈추지 않게 한다.
     sys.exit(main())

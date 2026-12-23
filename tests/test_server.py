@@ -2,6 +2,7 @@ import base64
 import email
 import io
 import json
+import os
 import ssl
 import sys
 import tempfile
@@ -195,6 +196,90 @@ class Protocol(Base):
         self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "list_mail"])
         self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in out[1]["result"]["tools"]))
         self.assertEqual([o["error"]["code"] for o in out[2:]], [-32601, -32700, -32600])
+
+
+class Setup(Base):
+    def setUp(self):
+        super().setUp()
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.config = Path(home.name, "config.toml")
+        patch = mock.patch.dict(os.environ, {"CODEX_HOME": home.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_setup(self, passwords, **options):
+        with mock.patch.object(app, "store_password") as store, \
+                mock.patch.object(app, "load_password", side_effect=passwords), \
+                mock.patch.object(app, "delete_password") as delete, \
+                mock.patch("builtins.input", side_effect=["wrong", fakes.USER]), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            try:
+                app.setup(None, options.get("allow", []), 500)
+            finally:
+                self.stored, self.deleted = store.call_count, delete.call_count
+        return out.getvalue()
+
+    def test_setup_retries_then_registers(self):
+        out = self.run_setup(["bad", fakes.PASSWORD])
+        self.assertEqual((self.stored, self.deleted), (2, 0))
+        text = self.config.read_text("utf-8")
+        self.assertIn("[mcp_servers.hiworks_mail]", text)
+        self.assertNotIn("allow-send-to", text)
+        self.assertNotIn(fakes.PASSWORD, text + out)
+
+    def test_setup_failure_registers_nothing(self):
+        with self.assertRaises(app.UserError):
+            self.run_setup(["bad"] * 3)
+        self.assertEqual(self.deleted, 1)
+        self.assertFalse(self.config.exists())
+
+    def test_register_keeps_other_settings(self):
+        other = ('# 메모\r\nmodel = "x"\r\n\r\n[mcp_servers.hiworks_mail_other]\r\ncommand = "a"\r\n'
+                 '\r\n[mcp_servers.hiworks_mail]\r\ncommand = "old"\r\n[mcp_servers.hiworks_mail.env]\r\nA = "1"\r\n'
+                 '\r\n[projects."/a/b"]\r\ntrust_level = "trusted"')
+        self.config.write_bytes(other.encode())
+        app.register(fakes.USER, ["example.com"], 500)
+        app.register(fakes.USER, ["example.com"], 500)
+        text = self.config.read_bytes().decode()
+        self.assertEqual(text.count("[mcp_servers.hiworks_mail]"), 1)
+        self.assertNotIn("old", text)
+        for kept in ("# 메모\r\n", "[mcp_servers.hiworks_mail_other]", 'trust_level = "trusted"'):
+            self.assertIn(kept, text)
+        try:
+            import tomllib
+        except ImportError:
+            pass
+        else:
+            table = tomllib.loads(text)["mcp_servers"]["hiworks_mail"]
+            self.assertEqual(table["command"], sys.executable)
+            self.assertEqual(table["args"], [str(Path(app.__file__).resolve()), "serve", "--user",
+                                             fakes.USER, "--allow-send-to", "example.com"])
+        self.assertTrue(app.unregister())
+        self.assertNotIn("[mcp_servers.hiworks_mail]", self.config.read_bytes().decode())
+        self.assertFalse(app.unregister())
+
+    @unittest.skipIf(sys.version_info < (3, 11), "tomllib 필요")
+    def test_broken_config_is_left_alone(self):
+        self.config.write_text("model = \n", "utf-8")
+        with self.assertRaises(app.UserError):
+            app.register(fakes.USER, [], 500)
+        self.assertEqual(self.config.read_text("utf-8"), "model = \n")
+        self.assertEqual(len(list(self.config.parent.iterdir())), 1)
+
+    def test_setup_refuses_without_terminal(self):
+        with mock.patch("sys.stdin", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(app.main(["setup"]), 1)
+        self.assertIn("자기 터미널", err.getvalue())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 전용")
+    def test_windows_credential_round_trip(self):
+        user = "ci-test@example.com"
+        self.addCleanup(app.windows_delete, user)
+        app.windows_store(user, "p@ss 비번")
+        self.assertEqual(app.load_password(user), "p@ss 비번")
+        self.assertTrue(app.delete_password(user))
+        self.assertIsNone(app.windows_load(user))
 
 
 if __name__ == "__main__":
