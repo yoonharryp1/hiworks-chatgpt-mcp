@@ -6,7 +6,9 @@ import os
 import ssl
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta
 from email import policy
 from pathlib import Path
 from unittest import mock
@@ -38,6 +40,8 @@ MAILS = [mail(subject=f"old {i}", date="Mon, 02 Nov 2026 01:00:00 +0000") for i 
          kind='multipart/mixed; boundary="B"', body=MULTI),
     mail("HTML mail", date="Wed, 02 Dec 2026 16:30:00 +0000", kind="text/html; charset=utf-8", body=HTML),
     mail("no date", date="garbage", body=b"line1\r\n.dot\r\n"),
+    mail("sent copy", "Me <USER@example.com>", date="Mon, 09 Nov 2026 01:00:00 +0000",
+         extra="Message-ID: <m2@example.com>\r\nReferences: <m1@example.com>\r\n"),
 ]
 
 
@@ -49,6 +53,12 @@ class Base(unittest.TestCase):
         cls.cert, cls.key = fakes.make_cert(cls.tmp.name)
 
     def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        patch = mock.patch.object(app, "home_dir", lambda: self.home)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.pop = fakes.pop3(self.cert, self.key, MAILS)
         self.smtp = fakes.smtp(self.cert, self.key)
         for server in (self.pop, self.smtp):
@@ -82,7 +92,7 @@ class Reading(Base):
         found = self.ok(self.server(), "search", query="견적 김철수")
         self.assertEqual([r["id"] for r in found["results"]], ["uid-13"])
         self.assertIn("[2026-12-01] 견적 요청 — 김철수", found["results"][0]["title"])
-        self.assertEqual((found["scanned"], found["total"]), (15, 15))
+        self.assertEqual((found["scanned"], found["total"]), (16, 16))
         self.assertEqual(self.ok(self.server(), "search", query="견적 없는말")["results"], [])
 
     def test_fetch_reads_beyond_first_digit_of_count(self):
@@ -174,10 +184,120 @@ class Safety(Base):
     def test_send_works(self):
         got = self.ok(self.server(allow=["example.com"]), "send_mail", to=["b@EXAMPLE.com"],
                       cc=["c@example.com"], subject="안녕하세요", body="본문\n.점")
-        self.assertEqual(got, {"accepted": ["b@EXAMPLE.com", "c@example.com"], "refused": []})
+        self.assertEqual(got, {"accepted": ["b@EXAMPLE.com", "c@example.com"], "refused": [],
+                               "copy_in_inbox": True})
         sent = email.message_from_bytes(self.smtp.sent[0], policy=policy.default)
         self.assertEqual((sent["Subject"], sent["From"]), ("안녕하세요", fakes.USER))
         self.assertIn("본문", sent.get_content())
+        self.assertEqual(self.smtp.commands.count("RCPT"), 3)  # 내 사본 포함
+        self.assertNotIn("user@example.com", sent["To"] + sent["Cc"])
+
+    def test_reply_keeps_thread(self):
+        self.ok(self.server(allow=["example.com"]), "send_mail", to=["b@example.com"],
+                subject="Re: x", body="b", reply_to_id="uid-16")
+        sent = email.message_from_bytes(self.smtp.sent[0], policy=policy.default)
+        self.assertEqual(sent["In-Reply-To"], "<m2@example.com>")
+        self.assertEqual(sent["References"], "<m1@example.com> <m2@example.com>")
+
+
+class Scheduling(Base):
+    def setUp(self):
+        super().setUp()
+        self.app = self.server(allow=["example.com"])
+        self.box = self.app.outbox
+        self.now = datetime.now(app.KST)
+        self.run_due(self.now)
+
+    def run_due(self, now, allow=("example.com",), password=fakes.PASSWORD):
+        self.box.send_due(lambda: app.Sender(fakes.USER, password, list(allow)), now)
+
+    def book(self, minutes=60, **extra):
+        when = (self.now + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M")
+        return self.ok(self.app, "schedule_mail", **{"to": ["a@example.com"], "subject": "예약",
+                                                     "body": "비밀 본문", "send_at": when, **extra})["id"]
+
+    def state(self):
+        got = self.ok(self.app, "list_scheduled")
+        return [(r["id"], r["status"]) for r in got["reservations"]]
+
+    def test_sends_once_at_the_right_time(self):
+        id = self.book()
+        self.run_due(self.now + timedelta(minutes=58))
+        self.assertEqual((self.state(), self.smtp.sent), ([(id, "scheduled")], []))
+        for _ in range(2):
+            self.run_due(self.now + timedelta(minutes=61))
+        self.assertEqual((self.state(), len(self.smtp.sent)), ([(id, "sent")], 1))
+        stored = "".join(p.read_text("utf-8") for p in self.box.folder.glob("*.json"))
+        self.assertNotIn("비밀 본문", stored)
+
+    def test_cancel(self):
+        id = self.book()
+        self.ok(self.app, "cancel_scheduled", id=id)
+        self.run_due(self.now + timedelta(minutes=61))
+        self.assertEqual((self.state(), self.smtp.sent), ([(id, "canceled")], []))
+        for bad in (id, "../../x", "0" * 12):
+            self.assertTrue(self.call(self.app, "cancel_scheduled", id=bad)["isError"])
+
+    def test_too_late_is_not_sent(self):
+        id = self.book()
+        self.run_due(self.now + timedelta(hours=5))
+        self.assertEqual((self.state(), self.smtp.sent), ([(id, "failed")], []))
+
+    def test_connection_failure_is_retried(self):
+        id = self.book()
+        with mock.patch.object(app, "SMTP_PORT", 1):
+            self.run_due(self.now + timedelta(minutes=61))
+        self.assertEqual(self.state(), [(id, "scheduled")])
+        self.run_due(self.now + timedelta(minutes=62))
+        self.assertEqual((self.state(), len(self.smtp.sent)), ([(id, "sent")], 1))
+
+    def test_interrupted_or_uncertain_is_never_resent(self):
+        first, second = self.book(), self.book(61)
+        self.assertTrue(self.box._move(first, "scheduled", "sending"))
+        old = time.time() - 3600
+        os.utime(self.box._path(first, "sending"), (old, old))
+        with mock.patch.object(app.smtplib.SMTP_SSL, "send_message", side_effect=OSError):
+            self.run_due(self.now + timedelta(minutes=62))
+        self.run_due(self.now + timedelta(minutes=63))
+        self.assertEqual(sorted(self.state()), sorted([(first, "unknown"), (second, "unknown")]))
+        self.assertEqual(self.smtp.sent, [])
+
+    def test_allowed_domains_are_checked_again_when_sending(self):
+        id = self.book()
+        self.run_due(self.now + timedelta(minutes=61), allow=["other.example"])
+        self.assertEqual((self.state(), self.smtp.sent), ([(id, "failed")], []))
+
+    def test_rejects_bad_requests(self):
+        good = {"to": ["a@example.com"], "subject": "s", "body": "b", "send_at": "2099-01-01T09:00"}
+        soon = (self.now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
+        for change in ({}, {"send_at": "2020-01-01T09:00"}, {"send_at": "내일 9시"},
+                       {"send_at": "2027-02-30T09:00"}, {"send_at": soon, "to": ["a@evil.example"]}):
+            self.assertTrue(self.call(self.app, "schedule_mail", **{**good, **change})["isError"], change)
+        old = time.time() - 3600
+        os.utime(self.box.folder / "last-run", (old, old))
+        result = self.call(self.app, "schedule_mail", **{**good, "send_at": soon})
+        self.assertIn("동작하지 않아", result["content"][0]["text"])
+        self.assertEqual(self.state(), [])
+
+    def test_list_sent_shows_only_my_mail(self):
+        self.assertEqual([m["subject"] for m in self.ok(self.app, "list_sent")["mails"]], ["sent copy"])
+        self.assertEqual(self.ok(self.app, "list_sent", query="없음")["mails"], [])
+
+    @unittest.skipUnless(os.environ.get("TEST_OS_SCHEDULER"), "운영체제에 실제로 등록하는 시험")
+    def test_real_os_scheduler(self):
+        program = app.install_copy()
+        (Path.home() / ".hiworks-chatgpt-mcp").exists() and self.skipTest("이미 설치되어 있음")
+        self.addCleanup(app.shutil.rmtree, Path.home() / ".hiworks-chatgpt-mcp", True)
+        self.addCleanup(app.remove_scheduler)
+        app.install_scheduler([str(program), "send-due", "--user", fakes.USER])
+        beat = Path.home() / ".hiworks-chatgpt-mcp" / "outbox" / "last-run"
+        for _ in range(100):
+            if beat.exists():
+                break
+            time.sleep(0.3)
+        self.assertTrue(beat.exists())
+        self.assertTrue(app.remove_scheduler())
+        self.assertFalse(app.remove_scheduler())
 
 
 class Protocol(Base):
@@ -193,7 +313,7 @@ class Protocol(Base):
         out = [json.loads(x) for x in sink.getvalue().splitlines()]
         self.assertEqual([o["id"] for o in out], [1, 2, 3, None, None])
         self.assertEqual(out[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "list_mail"])
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "list_mail", "list_sent"])
         self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in out[1]["result"]["tools"]))
         self.assertEqual([o["error"]["code"] for o in out[2:]], [-32601, -32700, -32600])
 
@@ -212,12 +332,16 @@ class Setup(Base):
         with mock.patch.object(app, "store_password") as store, \
                 mock.patch.object(app, "load_password", side_effect=passwords), \
                 mock.patch.object(app, "delete_password") as delete, \
-                mock.patch("builtins.input", side_effect=["wrong", fakes.USER]), \
+                mock.patch.object(app, "remove_scheduler"), \
+                mock.patch.object(app, "install_scheduler") as install, \
+                mock.patch("builtins.input", side_effect=["wrong", fakes.USER, "9",
+                                                          options.get("choice", "")]), \
                 mock.patch("sys.stdout", io.StringIO()) as out:
             try:
-                app.setup(None, options.get("allow", []), 500)
+                app.setup(None, [], 500)
             finally:
                 self.stored, self.deleted = store.call_count, delete.call_count
+                self.scheduler = install.call_args
         return out.getvalue()
 
     def test_setup_retries_then_registers(self):
@@ -227,6 +351,14 @@ class Setup(Base):
         self.assertIn("[mcp_servers.hiworks_mail]", text)
         self.assertNotIn("allow-send-to", text)
         self.assertNotIn(fakes.PASSWORD, text + out)
+        self.assertIsNone(self.scheduler)
+        self.assertTrue((self.home / "hiworks_mail_mcp.py").exists())
+
+    def test_setup_can_turn_on_sending(self):
+        self.run_setup([fakes.PASSWORD], choice="2")
+        self.assertIn('"--allow-send-to", "example.com"]', self.config.read_text("utf-8"))
+        self.assertEqual(self.scheduler.args[0][1:], ["send-due", "--user", fakes.USER,
+                                                      "--allow-send-to", "example.com"])
 
     def test_setup_failure_registers_nothing(self):
         with self.assertRaises(app.UserError):
@@ -243,7 +375,7 @@ class Setup(Base):
         app.register(fakes.USER, ["example.com"], 500)
         text = self.config.read_bytes().decode()
         self.assertEqual(text.count("[mcp_servers.hiworks_mail]"), 1)
-        self.assertNotIn("old", text)
+        self.assertNotIn('"old"', text)
         for kept in ("# 메모\r\n", "[mcp_servers.hiworks_mail_other]", 'trust_level = "trusted"'):
             self.assertIn(kept, text)
         try:
@@ -253,7 +385,7 @@ class Setup(Base):
         else:
             table = tomllib.loads(text)["mcp_servers"]["hiworks_mail"]
             self.assertEqual(table["command"], sys.executable)
-            self.assertEqual(table["args"], [str(Path(app.__file__).resolve()), "serve", "--user",
+            self.assertEqual(table["args"], [str(self.home / "hiworks_mail_mcp.py"), "serve", "--user",
                                              fakes.USER, "--allow-send-to", "example.com"])
         self.assertTrue(app.unregister())
         self.assertNotIn("[mcp_servers.hiworks_mail]", self.config.read_bytes().decode())

@@ -1,6 +1,6 @@
 # hiworks-chatgpt-mcp
 
-ChatGPT에서 내 하이웍스 받은 메일함을 검색하고 읽는 개인용 MCP 서버입니다.
+ChatGPT에서 내 하이웍스 메일을 찾아 읽고, 답장을 쓰고, 예약해서 보내는 개인용 MCP 서버입니다.
 하이웍스나 OpenAI의 공식 제품이 아닙니다.
 
 ```
@@ -16,7 +16,11 @@ ChatGPT 데스크톱 앱 · Codex ── 내 컴퓨터(이 서버) ── 하이
 | `search` | 최근 메일의 제목·보낸 사람·받는 사람 검색 |
 | `list_mail` | 기간·보낸 사람·제목으로 목록 조회 |
 | `fetch` | 메일 본문과 첨부파일 이름 읽기 |
-| `send_mail` | 메일 발송. **기본으로 꺼져 있음** |
+| `list_sent` | 이 도구로 보낸 메일 목록 (아래 "보낸 메일 보기" 참고) |
+| `send_mail` | 새 메일과 답장 보내기 |
+| `schedule_mail` `list_scheduled` `cancel_scheduled` | 메일 예약, 예약 목록, 예약 취소 |
+
+보내기와 예약은 **기본으로 꺼져 있고** `setup`에서 켤 수 있습니다.
 
 ## 연결하기 (ChatGPT 데스크톱 앱 · Codex)
 
@@ -43,26 +47,31 @@ py hiworks_mail_mcp.py setup
 필요한 것:
 
 - Python 3.9 이상 (추가로 설치할 Python 패키지 없음)
-- 하이웍스 메일 환경설정에서 POP3/SMTP 사용 허용
+- 하이웍스 웹의 메일 환경설정 > 기본 설정 > POP3/SMTP 설정을 `사용 함`으로 변경. 2단계 인증을 쓴다면 메일 전용 비밀번호도 필요
 - Codex를 쓸 수 있는 ChatGPT 계정
 
 비밀번호는 GPT 대화창이 아니라 **터미널에만** 입력하세요. macOS 키체인이나 Windows 자격 증명 관리자에 저장됩니다.
 그 밖의 운영체제에서는 `setup`을 쓸 수 없고 `HIWORKS_PASSWORD` 환경 변수를 사용해야 합니다.
 
-이 폴더를 옮기거나 지우면 연결이 끊어집니다. 옮긴 뒤에는 `setup`을 다시 실행하세요.
+`setup`은 실행 파일을 홈 폴더의 `.hiworks-chatgpt-mcp`에 복사하므로 내려받은 폴더는 지워도 됩니다. 새 버전을 받았거나 비밀번호를 바꿨다면 `setup`을 다시 실행하세요.
 
-## 발송 켜기
+## 메일 보내기와 예약
 
-허용할 도메인을 붙여 `setup`을 다시 실행하면 `send_mail`이 나타납니다.
+`setup` 중에 "메일 보내기와 예약도 켤까요?"가 나오면 우리 회사 주소로만 보낼지, 모든 주소로 보낼지 고릅니다. 나중에 바꾸려면 `setup`을 다시 실행하세요. 이렇게 말하면 됩니다.
 
-```bash
-python3 hiworks_mail_mcp.py setup --allow-send-to example.com
-```
+> 김 대리 메일에 "내일까지 회신드리겠습니다"라고 답장 써줘
+>
+> 이 메일은 내일 오전 9시에 보내줘
+>
+> 예약한 메일 보여줘 / 그 예약 취소해줘
 
-웹용 터널에서는 `--mcp-command` 안의 `serve` 뒤에 같은 옵션을 붙입니다.
+- **예약 메일은 내 컴퓨터가 보냅니다.** 그 시간에 컴퓨터가 켜져 있고 로그인되어 있어야 합니다. ChatGPT 앱은 꺼져 있어도 됩니다. 잠자기 등으로 늦으면 3시간까지는 늦게라도 보내고, 더 지나면 보내지 않습니다.
+- 이를 위해 1분마다 예약을 확인하는 작업이 macOS launchd나 Windows 작업 스케줄러에 등록됩니다.
+- 첨부파일과 숨은 참조는 지원하지 않습니다. 하이웍스의 임시 보관함과 예약함에는 나타나지 않습니다.
 
-여러 도메인은 옵션을 반복하고, `--allow-send-to '*'`는 모든 주소를 허용합니다.
-숨은 참조와 첨부파일 발송은 지원하지 않습니다.
+## 보낸 메일 보기
+
+하이웍스는 외부 프로그램에 보낸 편지함을 제공하지 않습니다([공식 안내](https://customer.gabia.com/manual/hiworks/3460/20100)). 대신 이 도구로 보낸 메일은 사본이 내 받은 메일함에 자동으로 오고, `list_sent`로 찾을 수 있습니다. **하이웍스 웹이나 앱에서 직접 보낸 메일은 조회할 수 없습니다.**
 
 ## ChatGPT 웹에서 쓰기 (고급)
 
@@ -113,13 +122,13 @@ python3 hiworks_mail_mcp.py setup --allow-send-to example.com
 
 6. [ChatGPT Plugins](https://chatgpt.com/plugins)에서 **+ → Add custom MCP server**를 누르고, Connection은 **Tunnel**, 인증은 없음으로 선택합니다.
 
-`tunnel-client run`이 켜져 있는 동안에만 ChatGPT가 메일을 조회할 수 있습니다.
+`tunnel-client run`이 켜져 있는 동안에만 ChatGPT가 메일을 조회할 수 있습니다. 보내기를 켜려면 `serve` 뒤에 `--allow-send-to example.com`을 붙입니다. 예약까지 쓰려면 먼저 `setup`에서 보내기를 켜야 합니다.
 
 ## 보안
 
 - 접속하는 메일 서버는 `pop3s.hiworks.com:995`와 `smtps.hiworks.com:465`로 고정되어 있고 TLS 인증서를 검증합니다.
 - 어떤 도구도 비밀번호를 받거나 반환하지 않습니다.
-- 메일을 삭제하는 명령이 없습니다. 메일 내용을 디스크에 저장하지 않습니다.
+- 메일을 삭제하는 명령이 없습니다. 메일 내용은 디스크에 저장하지 않습니다. 예외로 예약한 메일은 보낼 때까지 홈 폴더에 보관하고, 끝나면 본문을 지웁니다.
 - HTML 메일의 숨은 글과 보이지 않는 제어 문자를 가능한 범위에서 제거합니다.
 
 알고 있어야 할 점:
@@ -131,7 +140,7 @@ python3 hiworks_mail_mcp.py setup --allow-send-to example.com
 
 ## 한계
 
-- POP3 방식이라 받은 메일함만 보입니다. 보낸 메일함과 다른 폴더는 조회할 수 없습니다.
+- POP3 방식이라 받은 메일함만 보입니다. 보낸 편지함과 다른 폴더는 조회할 수 없습니다.
 - 최근 500통까지만 확인합니다. `--scan-limit`로 바꿀 수 있고, 결과의 `scanned`와 `total`로 확인 범위를 알 수 있습니다. 처음 조회는 40초에서 끊기며, 다시 조회하면 이어서 읽습니다.
 - 검색은 본문을 포함하지 않으며, 첨부파일은 이름만 보여 줍니다.
 
@@ -145,7 +154,7 @@ python3 -m unittest discover -s tests
 
 ## 연결 해제
 
-앱 등록과 저장된 비밀번호를 함께 지웁니다.
+앱 등록, 저장된 비밀번호, 예약 작업을 지웁니다. 대기 중인 예약은 취소됩니다.
 
 ```bash
 python3 hiworks_mail_mcp.py logout --user me@example.com
