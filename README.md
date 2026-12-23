@@ -17,6 +17,7 @@ ChatGPT 데스크톱 앱 · Codex ── 내 컴퓨터(이 서버) ── 하이
 | `list_mail` | 기간·보낸 사람·제목으로 목록 조회 |
 | `fetch` | 메일 본문과 첨부파일 이름 읽기 |
 | `list_sent` | 이 도구로 보낸 메일 목록 (아래 "보낸 메일 보기" 참고) |
+| `sent_samples` `get_writing_style` `save_writing_style` | 예전에 보낸 메일에서 내 말투를 배우고 기억하기 |
 | `send_mail` | 새 메일과 답장 보내기 |
 | `schedule_mail` `list_scheduled` `cancel_scheduled` | 메일 예약, 예약 목록, 예약 취소 |
 
@@ -67,6 +68,18 @@ ChatGPT의 [Skydive](https://help.openai.com/en/articles/20001745-using-skydive-
 **`setup`은 한 번만 하면 되고, 계속 켜 둘 프로그램은 없습니다.** 서버는 ChatGPT 앱이 필요할 때 자동으로 실행합니다. 예약 메일을 쓸 때만 그 시간에 컴퓨터가 켜져 있어야 합니다.
 
 연결하면 실행 파일을 홈 폴더의 `.hiworks-chatgpt-mcp`에 복사하므로 내려받은 폴더는 지워도 됩니다. 새 버전을 받았거나 비밀번호를 바꿨다면 다시 연결하세요.
+
+## 내 말투로 쓰게 하기
+
+예전에 보낸 메일을 한 번 보여 주면 ChatGPT가 말투를 정리해 기억하고, 이후 메일과 답장을 그 말투로 씁니다.
+
+1. 하이웍스 웹의 **보낸 메일함**에서 내 말투가 잘 드러나는 메일 20~30통을 고릅니다.
+2. **다른 작업 > 다운로드(PC 저장)**을 누릅니다. ZIP 파일로 저장됩니다. ([공식 매뉴얼](https://customer.gabia.com/manual/hiworks/116/20903))
+3. ChatGPT에 이렇게 말합니다.
+
+> 다운로드 폴더의 보낸메일 zip으로 내 말투 학습해줘
+
+정리한 말투를 먼저 보여 주고, 승인하면 내 컴퓨터의 `.hiworks-chatgpt-mcp/writing-style.txt`에 저장합니다. "내 말투 보여줘", "더 짧게 쓰는 걸로 바꿔줘", "내 말투 지워줘"도 됩니다. 고른 메일의 내용은 OpenAI로 전송되니 민감한 메일은 빼고, 끝나면 ZIP 파일을 지우세요.
 
 ## 메일 보내기와 예약
 

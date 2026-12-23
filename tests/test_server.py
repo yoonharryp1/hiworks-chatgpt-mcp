@@ -1,5 +1,6 @@
 import base64
 import email
+import email.message
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
+import zipfile
 from datetime import datetime, timedelta
 from email import policy
 from pathlib import Path
@@ -274,6 +276,62 @@ class Attaching(Base):
         self.assertEqual(self.sent_files(), [("a.pdf", b"original")])
 
 
+class WritingStyle(Attaching):
+    test_files_arrive_unchanged = test_unsafe_or_wrong_files_are_refused = None
+    test_scheduled_attachment_is_a_snapshot_and_is_removed_after = None
+
+    @staticmethod
+    def mail(day, body, sender=fakes.USER, kind="plain"):
+        msg = email.message.EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = f"홍길동 <{sender}>", "a@example.com", f"제목 {day}"
+        msg["Date"] = f"{day:02} Dec 2026 09:00:00 +0900"
+        msg.set_content(body, subtype=kind)
+        return msg.as_bytes()
+
+    def mails(self):
+        return {"보낸메일함/1.eml": self.mail(1, "안녕하세요, 홍길동입니다.\n첫 메일입니다.\n\n----- 원본 메일 -----\n상대 글"),
+                "2.EML": self.mail(2, "<p>네, 확인했습니다.<br>감사합니다.</p><p>보낸 사람: 상대 &lt;x@y.zz&gt;</p><p>상대 글</p>",
+                                   kind="html"),
+                "3.eml": self.mail(3, "On Tue, Dec 1, 2026 at 9:00 AM A <a@example.com> wrote:\n> 상대 글"),
+                "4.eml": self.mail(4, "남이 쓴 메일입니다. 상대 글", sender="other@example.com"),
+                "../5.txt": b"x"}
+
+    def test_samples_from_zip_folder_and_file(self):
+        archive = self.docs / "보낸메일함.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for name, data in self.mails().items():
+                z.writestr(name, data)
+        for name, data in self.mails().items():
+            if "txt" not in name:
+                self.file("Documents/풀린 폴더/" + name, data)
+        for path in (archive, self.docs / "풀린 폴더"):
+            got = self.ok(self.app, "sent_samples", path=str(path))
+            self.assertEqual([m["text"] for m in got["samples"]],
+                             ["네, 확인했습니다.\n감사합니다.", "안녕하세요, 홍길동입니다.\n첫 메일입니다."])
+            self.assertEqual((got["mine"], got["found"]), (2, 4))
+        self.assertEqual(sorted(p.name for p in self.docs.iterdir()), sorted(["보낸메일함.zip", "풀린 폴더"]))
+        self.assertEqual(len(self.ok(self.app, "sent_samples", path=str(archive), limit=1)["samples"]), 1)
+        one = self.file("Documents/one.eml", self.mails()["2.EML"])
+        self.assertEqual(self.ok(self.app, "sent_samples", path=one)["mine"], 1)
+
+    def test_bad_sample_files_are_explained(self):
+        for path in (self.file("Documents/a.pdf"), self.file(".ssh/a.eml"), str(self.docs / "none.zip"),
+                     self.file("Documents/broken.zip", b"PK\x03\x04broken"),
+                     self.file("Documents/other.eml", self.mails()["4.eml"])):
+            result = self.call(self.app, "sent_samples", path=path)
+            self.assertTrue(result["isError"], path)
+            self.assertNotIn("내부 오류", result["content"][0]["text"])
+
+    def test_style_is_kept_replaced_and_removed(self):
+        self.assertEqual(self.ok(self.app, "get_writing_style"), {"style": ""})
+        for style in ("짧고 정중하게", "안녕하세요로 시작"):
+            self.assertTrue(self.ok(self.app, "save_writing_style", style=style)["saved"])
+            self.assertEqual(self.ok(self.server(), "get_writing_style"), {"style": style})
+        self.assertTrue(self.call(self.app, "save_writing_style", style="가" * 4001)["isError"])
+        self.assertFalse(self.ok(self.app, "save_writing_style", style=" ")["saved"])
+        self.assertEqual(self.ok(self.app, "get_writing_style"), {"style": ""})
+
+
 class Scheduling(Base):
     def setUp(self):
         super().setUp()
@@ -382,8 +440,11 @@ class Protocol(Base):
         out = [json.loads(x) for x in sink.getvalue().splitlines()]
         self.assertEqual([o["id"] for o in out], [1, 2, 3, None, None])
         self.assertEqual(out[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "list_mail", "list_sent"])
-        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in out[1]["result"]["tools"]))
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "list_mail", "list_sent",
+                                                                        "sent_samples", "get_writing_style",
+                                                                        "save_writing_style"])
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"] if not t["annotations"]["readOnlyHint"]],
+                         ["save_writing_style"])
         self.assertEqual([o["error"]["code"] for o in out[2:]], [-32601, -32700, -32600])
 
 
