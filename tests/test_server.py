@@ -7,6 +7,7 @@ import ssl
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from datetime import datetime, timedelta
 from email import policy
@@ -185,7 +186,7 @@ class Safety(Base):
         got = self.ok(self.server(allow=["example.com"]), "send_mail", to=["b@EXAMPLE.com"],
                       cc=["c@example.com"], subject="안녕하세요", body="본문\n.점")
         self.assertEqual(got, {"accepted": ["b@EXAMPLE.com", "c@example.com"], "refused": [],
-                               "copy_in_inbox": True})
+                               "copy_in_inbox": True, "attachments": []})
         sent = email.message_from_bytes(self.smtp.sent[0], policy=policy.default)
         self.assertEqual((sent["Subject"], sent["From"]), ("안녕하세요", fakes.USER))
         self.assertIn("본문", sent.get_content())
@@ -198,6 +199,80 @@ class Safety(Base):
         sent = email.message_from_bytes(self.smtp.sent[0], policy=policy.default)
         self.assertEqual(sent["In-Reply-To"], "<m2@example.com>")
         self.assertEqual(sent["References"], "<m1@example.com> <m2@example.com>")
+
+
+class Attaching(Base):
+    def setUp(self):
+        super().setUp()
+        self.user_home = Path(self.home, "사용자").resolve()
+        self.docs = self.user_home / "Documents"
+        self.docs.mkdir(parents=True)
+        patch = mock.patch.object(app.Path, "home", lambda: self.user_home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.app = self.server(allow=["example.com"])
+        self.app.outbox.send_due(lambda: None)
+
+    def file(self, name, data=b"x"):
+        path = self.user_home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return str(path)
+
+    def send(self, *paths, name="send_mail", **extra):
+        return self.call(self.app, name, to=["a@example.com"], subject="s", body="본문",
+                         attachments=list(paths), **extra)
+
+    def sent_files(self):
+        msg = email.message_from_bytes(self.smtp.sent[-1], policy=policy.default)
+        self.assertIn("본문", msg.get_body().get_content())
+        return [(a.get_filename(), a.get_payload(decode=True)) for a in msg.iter_attachments()]
+
+    def test_files_arrive_unchanged(self):
+        data = bytes(range(256)) * 20 + b"\r\n.\r\n"
+        text = "첫 줄\n.둘째 줄\r\n".encode("cp949")
+        nfd = "Documents/" + unicodedata.normalize("NFD", "견적서 최종.xlsx")
+        result = self.send(self.file(nfd, data), self.file("Documents/메모.txt", text))
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(self.sent_files(), [("견적서 최종.xlsx", data), ("메모.txt", text)])
+        self.assertEqual(result["structuredContent"]["attachments"][1], {"name": "메모.txt", "bytes": len(text)})
+
+    def test_unsafe_or_wrong_files_are_refused(self):
+        outside = Path(self.home, "outside.pdf")
+        outside.write_bytes(b"x")
+        bad = [str(outside), "Documents/a.pdf", str(self.docs), str(self.docs / "none.pdf"),
+               self.file(".ssh/config"), self.file("Documents/.hidden/a.pdf"), self.file("Library/a.pdf"),
+               self.file("AppData/a.pdf"), self.file("Documents/server.pem"), self.file("Documents/id_rsa"),
+               str(self.docs / ".." / ".." / "outside.pdf")]
+        if sys.platform != "win32":
+            link = self.docs / "link.pdf"
+            link.symlink_to(self.user_home / ".ssh" / "config")
+            bad.append(str(link))
+        for path in bad:
+            self.assertTrue(self.send(path)["isError"], path)
+        with mock.patch.object(app, "MAX_ATTACH_BYTES", 5):
+            self.assertTrue(self.send(self.file("a.bin", b"123"), self.file("b.bin", b"456"))["isError"])
+        self.assertTrue(self.send(*[self.file("a.bin")] * 11)["isError"])
+        self.assertEqual(self.smtp.sent, [])
+        self.app.attachments = app.Attachments([self.home])
+        self.assertFalse(self.send(str(outside))["isError"])
+
+    def test_scheduled_attachment_is_a_snapshot_and_is_removed_after(self):
+        path = self.file("Documents/a.pdf", b"original")
+        when = datetime.now(app.KST) + timedelta(hours=1)
+        make = lambda: app.Sender(fakes.USER, fakes.PASSWORD, ["example.com"])
+        for cancel in (False, True):
+            Path(path).write_bytes(b"original")
+            result = self.send(path, name="schedule_mail", send_at=when.strftime("%Y-%m-%dT%H:%M"))
+            self.assertFalse(result["isError"], result)
+            Path(path).write_bytes(b"changed")
+            self.assertEqual(len(list(self.app.outbox.folder.glob("*.files"))), 1)
+            if cancel:
+                self.ok(self.app, "cancel_scheduled", id=result["structuredContent"]["id"])
+            self.app.outbox.send_due(make, when + timedelta(minutes=1))
+            self.assertEqual(list(self.app.outbox.folder.glob("*.files")), [])
+        self.assertEqual(len(self.smtp.sent), 1)
+        self.assertEqual(self.sent_files(), [("a.pdf", b"original")])
 
 
 class Scheduling(Base):
@@ -328,43 +403,92 @@ class Setup(Base):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def run_setup(self, passwords, **options):
-        with mock.patch.object(app, "store_password") as store, \
-                mock.patch.object(app, "load_password", side_effect=passwords), \
-                mock.patch.object(app, "delete_password") as delete, \
+    def run_setup(self, answers, sending=0, screen=None):
+        if screen is None:
+            screen = mock.Mock()
+            screen.credentials.side_effect = answers
+            screen.sending.return_value = sending
+        self.screen = screen
+        with mock.patch.object(app, "store_password") as self.store, \
                 mock.patch.object(app, "remove_scheduler"), \
-                mock.patch.object(app, "install_scheduler") as install, \
-                mock.patch("builtins.input", side_effect=["wrong", fakes.USER, "9",
-                                                          options.get("choice", "")]), \
+                mock.patch.object(app, "install_scheduler") as self.scheduler, \
                 mock.patch("sys.stdout", io.StringIO()) as out:
-            try:
-                app.setup(None, [], 500)
-            finally:
-                self.stored, self.deleted = store.call_count, delete.call_count
-                self.scheduler = install.call_args
+            app.setup(screen, "", [], 500)
         return out.getvalue()
 
-    def test_setup_retries_then_registers(self):
-        out = self.run_setup(["bad", fakes.PASSWORD])
-        self.assertEqual((self.stored, self.deleted), (2, 0))
+    def test_setup_retries_and_stores_only_a_working_password(self):
+        out = self.run_setup([("wrong", "x"), (fakes.USER, "bad"), (fakes.USER, fakes.PASSWORD)])
+        self.store.assert_called_once_with(fakes.USER, fakes.PASSWORD)
+        self.assertIn("로그인에 실패", self.screen.credentials.call_args.args[1])
         text = self.config.read_text("utf-8")
         self.assertIn("[mcp_servers.hiworks_mail]", text)
         self.assertNotIn("allow-send-to", text)
         self.assertNotIn(fakes.PASSWORD, text + out)
-        self.assertIsNone(self.scheduler)
+        self.scheduler.assert_not_called()
         self.assertTrue((self.home / "hiworks_mail_mcp.py").exists())
 
     def test_setup_can_turn_on_sending(self):
-        self.run_setup([fakes.PASSWORD], choice="2")
+        self.run_setup([(fakes.USER, fakes.PASSWORD)], sending=1)
         self.assertIn('"--allow-send-to", "example.com"]', self.config.read_text("utf-8"))
-        self.assertEqual(self.scheduler.args[0][1:], ["send-due", "--user", fakes.USER,
-                                                      "--allow-send-to", "example.com"])
+        self.assertEqual(self.scheduler.call_args.args[0][1:],
+                         ["send-due", "--user", fakes.USER, "--allow-send-to", "example.com"])
 
     def test_setup_failure_registers_nothing(self):
-        with self.assertRaises(app.UserError):
-            self.run_setup(["bad"] * 3)
-        self.assertEqual(self.deleted, 1)
-        self.assertFalse(self.config.exists())
+        for answers in ([(fakes.USER, "bad")] * 3, app.Canceled()):
+            with self.assertRaises(app.UserError):
+                self.run_setup(answers)
+            self.store.assert_not_called()
+            self.assertFalse(self.config.exists())
+
+    def test_terminal_screen(self):
+        with mock.patch("builtins.input", side_effect=[fakes.USER, "9", "3"]), \
+                mock.patch.object(app.getpass, "getpass", return_value=fakes.PASSWORD):
+            self.run_setup(None, screen=app.Terminal())
+        self.assertIn('"--allow-send-to", "*"]', self.config.read_text("utf-8"))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 전용")
+    def test_windows_window(self):
+        class Robot(app.TkWindow):
+            def opened(self, root, submit):
+                def fill():
+                    entries = [w for w in root.winfo_children()[0].winfo_children()
+                               if w.winfo_class() == "Entry"]
+                    for entry, text in zip(entries, (fakes.USER, fakes.PASSWORD)):
+                        entry.delete(0, "end")
+                        entry.insert(0, text)
+                    for w in root.winfo_children()[0].winfo_children():
+                        if w.winfo_class() == "Radiobutton" and "example.com" in w["text"]:
+                            w.invoke()
+                    submit()
+                root.after(200, fill)
+        self.run_setup(None, screen=Robot())
+        self.assertIn('"--allow-send-to", "example.com"]', self.config.read_text("utf-8"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS 전용")
+    def test_mac_window_passes_answers_and_cancel(self):
+        def osascript(code, out="", err=""):
+            return mock.patch.object(app.subprocess, "run", return_value=mock.Mock(
+                returncode=code, stdout=out, stderr=err))
+        with osascript(0, " pa ss \n") as run:
+            self.assertEqual(app.MacWindow().credentials("", "")[1], " pa ss ")
+            self.assertNotIn(" pa ss ", str(run.call_args_list))
+        with osascript(1, err="execution error: (-128)"), self.assertRaises(app.Canceled):
+            app.MacWindow().credentials("", "")
+        for script in (app.MacWindow.ASK % "", app.MacWindow.ASK % " with hidden answer", app.MacWindow.CHOOSE):
+            built = app.subprocess.run(["/usr/bin/osacompile", "-o", str(self.home / "x.scpt"), "-"],
+                                       input=script, text=True, capture_output=True, encoding="utf-8")
+            self.assertEqual(built.returncode, 0, built.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("TEST_OS_SCHEDULER"), "키체인 시험")
+    def test_mac_keychain_round_trip(self):
+        user, password = "ci-test@example.com", "p\"a s\\$1'%x`;"
+        with mock.patch.object(app, "KEYCHAIN_SERVICE", "hiworks-chatgpt-mcp-test"):
+            self.addCleanup(app._security, "delete-generic-password", "-s", "hiworks-chatgpt-mcp-test",
+                            "-a", user, capture_output=True)
+            for value in ("old", password):
+                app.store_password(user, value)
+                self.assertEqual(app.load_password(user), value)
+            self.assertTrue(app.delete_password(user))
 
     def test_register_keeps_other_settings(self):
         other = ('# 메모\r\nmodel = "x"\r\n\r\n[mcp_servers.hiworks_mail_other]\r\ncommand = "a"\r\n'
@@ -399,10 +523,13 @@ class Setup(Base):
         self.assertEqual(self.config.read_text("utf-8"), "model = \n")
         self.assertEqual(len(list(self.config.parent.iterdir())), 1)
 
-    def test_setup_refuses_without_terminal(self):
-        with mock.patch("sys.stdin", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
-            self.assertEqual(app.main(["setup"]), 1)
-        self.assertIn("자기 터미널", err.getvalue())
+    def test_window_is_used_when_there_is_no_terminal(self):
+        with mock.patch("sys.stdin", io.StringIO()):
+            if sys.platform in ("darwin", "win32"):
+                self.assertNotIsInstance(app.choose_screen(False), app.Terminal)
+            else:
+                with self.assertRaises(app.UserError):
+                    app.choose_screen(False)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows 전용")
     def test_windows_credential_round_trip(self):
