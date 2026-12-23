@@ -1,0 +1,119 @@
+# hiworks-chatgpt-mcp
+
+ChatGPT에서 내 하이웍스 받은 메일함을 검색하고 읽는 개인용 MCP 서버입니다.
+하이웍스나 OpenAI의 공식 제품이 아닙니다.
+
+```
+ChatGPT ── OpenAI Secure MCP Tunnel ── 내 컴퓨터(이 서버) ── 하이웍스 POP3/SMTP
+```
+
+서버는 내 컴퓨터에서만 실행되고 인터넷에 포트를 열지 않습니다.
+
+## 도구
+
+| 도구 | 기능 |
+|---|---|
+| `search` | 최근 메일의 제목·보낸 사람·받는 사람 검색 |
+| `list_mail` | 기간·보낸 사람·제목으로 목록 조회 |
+| `fetch` | 메일 본문과 첨부파일 이름 읽기 |
+| `send_mail` | 메일 발송. **기본으로 꺼져 있음** |
+
+## 준비
+
+- Python 3.9 이상 (추가로 설치할 Python 패키지 없음)
+- 하이웍스 설정에서 POP3/SMTP 사용 허용
+- 사용자 지정 MCP 서버를 추가할 수 있는 ChatGPT 계정. 요금제와 관리자 설정에 따라 메뉴가 없을 수 있습니다.
+- [OpenAI Platform의 터널](https://platform.openai.com/settings/organization/tunnels)과 Tunnels **Read + Use** 권한만 가진 API 키
+
+## 설치
+
+아래의 `me@example.com`, 경로, 터널 ID는 자기 것으로 바꾸세요. 경로에는 공백이 없는 편이 안전합니다.
+
+1. 비밀번호를 macOS 키체인에 저장합니다. 비밀번호는 화면에서 직접 입력합니다.
+
+   ```bash
+   python3 hiworks_mail_mcp.py login --user me@example.com
+   ```
+
+2. 접속을 확인합니다. 메일 수만 표시합니다.
+
+   ```bash
+   python3 hiworks_mail_mcp.py check --user me@example.com
+   ```
+
+3. OpenAI 터널 클라이언트를 설치합니다.
+
+   ```bash
+   brew install openai/tools/tunnel-client
+   ```
+
+4. 터널 API 키를 입력합니다(zsh 기준, 입력 내용은 화면과 명령 기록에 남지 않습니다).
+
+   ```bash
+   read -s "CONTROL_PLANE_API_KEY?API 키: " && export CONTROL_PLANE_API_KEY
+   ```
+
+5. 프로필을 만들고 점검한 뒤 실행합니다.
+
+   ```bash
+   tunnel-client init --sample sample_mcp_stdio_local --profile hiworks --tunnel-id tunnel_내터널ID --mcp-command "python3 /절대경로/hiworks_mail_mcp.py serve --user me@example.com"
+   ```
+
+   ```bash
+   tunnel-client doctor --profile hiworks --explain
+   ```
+
+   ```bash
+   tunnel-client run --profile hiworks
+   ```
+
+6. [ChatGPT Plugins](https://chatgpt.com/plugins)에서 **+ → Add custom MCP server**를 누르고, Connection은 **Tunnel**, 인증은 없음으로 선택합니다.
+
+`tunnel-client run`이 켜져 있는 동안에만 ChatGPT가 메일을 조회할 수 있습니다.
+
+macOS가 아니면 `login` 대신 `HIWORKS_PASSWORD` 환경 변수를 사용합니다.
+
+## 발송 켜기
+
+5번의 `--mcp-command` 안에 허용할 도메인을 적으면 `send_mail`이 나타납니다.
+
+```
+... serve --user me@example.com --allow-send-to example.com
+```
+
+여러 도메인은 옵션을 반복하고, `--allow-send-to '*'`는 모든 주소를 허용합니다.
+숨은 참조와 첨부파일 발송은 지원하지 않습니다.
+
+## 보안
+
+- 접속하는 메일 서버는 `pop3s.hiworks.com:995`와 `smtps.hiworks.com:465`로 고정되어 있고 TLS 인증서를 검증합니다.
+- 어떤 도구도 비밀번호를 받거나 반환하지 않습니다.
+- 메일을 삭제하는 명령이 없습니다. 메일 내용을 디스크에 저장하지 않습니다.
+- HTML 메일의 숨은 글과 보이지 않는 제어 문자를 가능한 범위에서 제거합니다.
+
+알고 있어야 할 점:
+
+- **조회한 메일 내용은 OpenAI로 전송됩니다.** 회사 메일이라면 사내 보안 규정을 먼저 확인하세요.
+- **이 서버에는 사용자 구분이 없습니다.** 연결한 플러그인이나 터널을 다른 사람과 공유하면 그 사람도 내 메일을 읽을 수 있습니다. 워크스페이스에 게시하지 마세요.
+- 메일 속 악성 지시문(프롬프트 인젝션)을 완전히 막을 수는 없습니다. 발송은 꼭 필요할 때만, 좁은 도메인으로 켜고 매번 내용을 확인하세요.
+- 키체인에 저장한 비밀번호는 같은 macOS 계정으로 실행되는 다른 프로그램도 읽을 수 있습니다.
+
+## 한계
+
+- POP3 방식이라 받은 메일함만 보입니다. 보낸 메일함과 다른 폴더는 조회할 수 없습니다.
+- 최근 500통까지만 확인합니다. `--scan-limit`로 바꿀 수 있고, 결과의 `scanned`와 `total`로 확인 범위를 알 수 있습니다. 처음 조회는 40초에서 끊기며, 다시 조회하면 이어서 읽습니다.
+- 검색은 본문을 포함하지 않으며, 첨부파일은 이름만 보여 줍니다.
+
+## 테스트
+
+가짜 메일 서버로 실행하며 실제 계정에는 접속하지 않습니다. `openssl` 명령이 필요합니다.
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## 비밀번호 삭제
+
+```bash
+python3 hiworks_mail_mcp.py logout --user me@example.com
+```
