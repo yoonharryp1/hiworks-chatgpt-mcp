@@ -68,8 +68,8 @@ class Base(unittest.TestCase):
         self.trust = mock.patch.object(app.ssl, "create_default_context",
                                        lambda: real(cafile=str(self.cert)))
         for patch in (self.trust, mock.patch.multiple(
-                app, POP3_HOST="localhost", POP3_PORT=self.pop.port,
-                SMTP_HOST="localhost", SMTP_PORT=self.smtp.port)):
+                app, POP3_HOST="127.0.0.1", POP3_PORT=self.pop.port,
+                SMTP_HOST="127.0.0.1", SMTP_PORT=self.smtp.port)):
             patch.start()
             self.addCleanup(patch.stop)
 

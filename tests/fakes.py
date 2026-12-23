@@ -11,7 +11,7 @@ USER, PASSWORD = "user@example.com", "s3cret-test-only"
 def make_cert(folder):
     cert, key = Path(folder, "cert.pem"), Path(folder, "key.pem")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
                     "-keyout", key, "-out", cert], check=True, capture_output=True)
     return cert, key
 
@@ -20,7 +20,7 @@ class _TLS(socketserver.ThreadingTCPServer):
     allow_reuse_address = daemon_threads = True
 
     def __init__(self, handler, cert, key):
-        super().__init__(("localhost", 0), handler)
+        super().__init__(("127.0.0.1", 0), handler)
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(cert, key)
         self.commands = []

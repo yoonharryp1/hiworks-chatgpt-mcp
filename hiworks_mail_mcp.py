@@ -377,7 +377,10 @@ class Sender:
         # 있도록 내 받은 메일함으로 사본을 보낸다.
         envelope = list(dict.fromkeys(recipients + [self.user]))
         try:
+            # local_hostname을 정하지 않으면 컴퓨터 이름을 DNS로 찾느라 느리고, 그 이름이
+            # 메일 머리글에 남을 수 있다.
             smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=TIMEOUT,
+                                    local_hostname="[127.0.0.1]",
                                     context=ssl.create_default_context())
         except (OSError, smtplib.SMTPException):
             raise NotConnected("하이웍스 SMTP 서버에 접속하지 못했습니다. 보내지 않았습니다.")
