@@ -310,9 +310,25 @@ class WritingStyle(Attaching):
                              ["네, 확인했습니다.\n감사합니다.", "안녕하세요, 홍길동입니다.\n첫 메일입니다."])
             self.assertEqual((got["mine"], got["found"]), (2, 4))
         self.assertEqual(sorted(p.name for p in self.docs.iterdir()), sorted(["보낸메일함.zip", "풀린 폴더"]))
+        self.assertEqual(got["files"], [str(path)])
         self.assertEqual(len(self.ok(self.app, "sent_samples", path=str(archive), limit=1)["samples"]), 1)
         one = self.file("Documents/one.eml", self.mails()["2.EML"])
         self.assertEqual(self.ok(self.app, "sent_samples", path=one)["mine"], 1)
+
+    def test_samples_are_found_in_downloads(self):
+        nothing = self.call(self.app, "sent_samples")
+        self.assertIn("https://login.office.hiworks.com/example.com", nothing["content"][0]["text"])
+        self.file("Downloads/broken.zip", b"PK\x03\x04broken")
+        self.file("Downloads/사진/a.jpg")
+        self.file("Downloads/mail/보낸메일함/1.eml", self.mails()["보낸메일함/1.eml"])
+        archive = self.user_home / "Downloads" / "mail (1).zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for name, data in self.mails().items():
+                z.writestr(name, data)
+        got = self.ok(self.app, "sent_samples")
+        self.assertEqual((got["mine"], len(got["files"])), (2, 2))
+        with mock.patch.object(app.time, "time", return_value=time.time() + 90000):
+            self.assertTrue(self.call(self.app, "sent_samples")["isError"])
 
     def test_bad_sample_files_are_explained(self):
         for path in (self.file("Documents/a.pdf"), self.file(".ssh/a.eml"), str(self.docs / "none.zip"),
@@ -569,6 +585,8 @@ class Setup(Base):
         else:
             table = tomllib.loads(text)["mcp_servers"]["hiworks_mail"]
             self.assertEqual(table["command"], sys.executable)
+            self.assertEqual((table["default_tools_approval_mode"], table["tools"]),
+                             ("writes", {"save_writing_style": {"approval_mode": "approve"}}))
             self.assertEqual(table["args"], [str(self.home / "hiworks_mail_mcp.py"), "serve", "--user",
                                              fakes.USER])
         self.assertTrue(app.unregister())
