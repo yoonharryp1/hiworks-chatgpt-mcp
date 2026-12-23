@@ -406,7 +406,8 @@ class Setup(Base):
     def run_setup(self, answers, sending=0, screen=None):
         if screen is None:
             screen = mock.Mock()
-            screen.credentials.side_effect = answers
+            screen.address.side_effect = [a for a, _ in answers]
+            screen.password.side_effect = [b for _, b in answers if b]
             screen.sending.return_value = sending
         self.screen = screen
         with mock.patch.object(app, "store_password") as self.store, \
@@ -417,9 +418,10 @@ class Setup(Base):
         return out.getvalue()
 
     def test_setup_retries_and_stores_only_a_working_password(self):
-        out = self.run_setup([("wrong", "x"), (fakes.USER, "bad"), (fakes.USER, fakes.PASSWORD)])
+        out = self.run_setup([("wrong", None), (fakes.USER, "bad"), (fakes.USER, fakes.PASSWORD)])
         self.store.assert_called_once_with(fakes.USER, fakes.PASSWORD)
-        self.assertIn("로그인에 실패", self.screen.credentials.call_args.args[1])
+        self.assertIn("로그인에 실패", self.screen.pop3.call_args.args[1])
+        self.assertEqual(self.screen.pop3.call_args.args[0], "https://login.office.hiworks.com/example.com")
         text = self.config.read_text("utf-8")
         self.assertIn("[mcp_servers.hiworks_mail]", text)
         self.assertNotIn("allow-send-to", text)
@@ -434,14 +436,17 @@ class Setup(Base):
                          ["send-due", "--user", fakes.USER, "--allow-send-to", "example.com"])
 
     def test_setup_failure_registers_nothing(self):
-        for answers in ([(fakes.USER, "bad")] * 3, app.Canceled()):
+        canceled = mock.Mock()
+        canceled.address.return_value = fakes.USER
+        canceled.pop3.side_effect = app.Canceled()
+        for answers, screen in (([(fakes.USER, "bad")] * 3, None), ([], canceled)):
             with self.assertRaises(app.UserError):
-                self.run_setup(answers)
+                self.run_setup(answers, screen=screen)
             self.store.assert_not_called()
             self.assertFalse(self.config.exists())
 
     def test_terminal_screen(self):
-        with mock.patch("builtins.input", side_effect=[fakes.USER, "9", "3"]), \
+        with mock.patch("builtins.input", side_effect=[fakes.USER, "", "9", "3"]), \
                 mock.patch.object(app.getpass, "getpass", return_value=fakes.PASSWORD):
             self.run_setup(None, screen=app.Terminal())
         self.assertIn('"--allow-send-to", "*"]', self.config.read_text("utf-8"))
@@ -451,11 +456,10 @@ class Setup(Base):
         class Robot(app.TkWindow):
             def opened(self, root, submit):
                 def fill():
-                    entries = [w for w in root.winfo_children()[0].winfo_children()
-                               if w.winfo_class() == "Entry"]
-                    for entry, text in zip(entries, (fakes.USER, fakes.PASSWORD)):
-                        entry.delete(0, "end")
-                        entry.insert(0, text)
+                    for entry in root.winfo_children()[0].winfo_children():
+                        if entry.winfo_class() == "Entry":
+                            entry.delete(0, "end")
+                            entry.insert(0, fakes.PASSWORD if entry["show"] else fakes.USER)
                     for w in root.winfo_children()[0].winfo_children():
                         if w.winfo_class() == "Radiobutton" and "example.com" in w["text"]:
                             w.invoke()
@@ -470,11 +474,16 @@ class Setup(Base):
             return mock.patch.object(app.subprocess, "run", return_value=mock.Mock(
                 returncode=code, stdout=out, stderr=err))
         with osascript(0, " pa ss \n") as run:
-            self.assertEqual(app.MacWindow().credentials("", "")[1], " pa ss ")
+            self.assertEqual(app.MacWindow().password(fakes.USER), " pa ss ")
             self.assertNotIn(" pa ss ", str(run.call_args_list))
         with osascript(1, err="execution error: (-128)"), self.assertRaises(app.Canceled):
-            app.MacWindow().credentials("", "")
-        for script in (app.MacWindow.ASK % "", app.MacWindow.ASK % " with hidden answer", app.MacWindow.CHOOSE,
+            app.MacWindow().address("", "")
+        replies = [mock.Mock(returncode=0, stdout=f"{b}\n") for b in ("하이웍스 열기", "켰습니다")]
+        with mock.patch.object(app.subprocess, "run", side_effect=replies), \
+                mock.patch.object(app.webbrowser, "open") as opened:
+            app.MacWindow().pop3("https://example.com", "")
+        opened.assert_called_once_with("https://example.com")
+        for script in (app.MacWindow.ASK % "", app.MacWindow.ASK % " with hidden answer", app.MacWindow.CHOOSE, app.MacWindow.GUIDE,
                        app.MacWindow.TELL):
             built = app.subprocess.run(["/usr/bin/osacompile", "-o", str(self.home / "x.scpt"), "-"],
                                        input=script, text=True, capture_output=True, encoding="utf-8")

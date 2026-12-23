@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import webbrowser
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from email import message_from_bytes
@@ -32,7 +33,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 POP3_HOST, POP3_PORT = "pop3s.hiworks.com", 995
 SMTP_HOST, SMTP_PORT = "smtps.hiworks.com", 465
 KEYCHAIN_SERVICE = "hiworks-chatgpt-mcp"
@@ -1193,6 +1194,15 @@ def unregister() -> bool:
 SENDING = ("켜지 않음 (읽기만)", "우리 회사 주소({domain})로만 보내기", "모든 주소로 보내기")
 SENDING_HELP = "메일 보내기와 예약도 켤까요? 켜도 보낼 때마다 ChatGPT가 승인을 요청합니다."
 TITLE = "하이웍스 연결"
+POP3_HELP = """먼저 하이웍스에서 POP3/SMTP를 켜야 합니다. 처음에는 꺼져 있습니다.
+
+1. 하이웍스에 로그인해 [메일]을 엽니다.
+2. 왼쪽 아래 [메일 환경설정] > [기본 설정] > [POP3/SMTP]를 누릅니다.
+3. POP3/SMTP 설정을 [사용 함]으로 바꿉니다.
+4. 읽음 표시는 [POP3로 가져간 메일 읽지 않음 표시]를 권합니다. 그대로 두면 ChatGPT가 가져간 메일이 읽은 메일로 바뀝니다.
+5. 저장한 뒤 이 창으로 돌아옵니다.
+
+바꿀 수 없다면 회사의 하이웍스 관리자에게 문의하세요."""
 
 
 class Canceled(UserError):
@@ -1201,11 +1211,16 @@ class Canceled(UserError):
 
 
 class Terminal:
-    def credentials(self, user: str, problem: str) -> tuple[str, str]:
+    def address(self, user: str, problem: str) -> str:
         if problem:
             print(f"\n{problem}\n")
-        typed = input(f"하이웍스 메일 주소{f' [{user}]' if user else ''}: ").strip()
-        return typed or user, getpass.getpass("비밀번호(입력해도 화면에 보이지 않음): ")
+        return input(f"하이웍스 메일 주소{f' [{user}]' if user else ''}: ").strip() or user
+
+    def pop3(self, url: str, problem: str):
+        input(f"\n{problem + chr(10) * 2 if problem else ''}{POP3_HELP}\n\n하이웍스: {url}\n\n켰으면 Enter를 누르세요. ")
+
+    def password(self, user: str) -> str:
+        return getpass.getpass("비밀번호(입력해도 화면에 보이지 않음): ")
 
     def sending(self, options: list[str]) -> int:
         print(f"\n{SENDING_HELP}")
@@ -1229,6 +1244,13 @@ class MacWindow:
   if gave up of r then error number -128
   return text returned of r
 end run"""
+    GUIDE = """on run argv
+  tell current application to activate
+  set r to display dialog (item 1 of argv) with title "하이웍스 연결" ¬
+    buttons {"취소", "하이웍스 열기", "켰습니다"} default button 3 cancel button 1 giving up after 1800
+  if gave up of r then error number -128
+  return button returned of r
+end run"""
     TELL = """on run argv
   tell current application to activate
   display dialog (item 1 of argv) with title "하이웍스 연결" buttons {"확인"} default button 1 giving up after 120
@@ -1251,12 +1273,19 @@ end run"""
             raise UserError("입력 창을 띄우지 못했습니다. 터미널에서 setup을 실행하세요.")
         return done.stdout[:-1]  # osascript가 붙이는 줄바꿈 하나만 뗀다
 
-    def credentials(self, user: str, problem: str) -> tuple[str, str]:
+    def address(self, user: str, problem: str) -> str:
         head = f"{problem}\n\n" if problem else ""
-        user = self._run(self.ASK % "", f"{head}하이웍스 메일 주소를 입력하세요.", user).strip()
-        return user, self._run(self.ASK % " with hidden answer",
-                               f"{user}의 비밀번호를 입력하세요.\n\n2단계 인증을 쓰거나 메일 전용 비밀번호를 "
-                               "만들었다면 그 비밀번호를 입력하세요. macOS 키체인에만 저장됩니다.", "")
+        return self._run(self.ASK % "", f"{head}하이웍스 메일 주소를 입력하세요.", user).strip()
+
+    def pop3(self, url: str, problem: str):
+        head = f"{problem}\n\n" if problem else ""
+        while self._run(self.GUIDE, head + POP3_HELP) == "하이웍스 열기":
+            webbrowser.open(url)
+
+    def password(self, user: str) -> str:
+        return self._run(self.ASK % " with hidden answer",
+                         f"{user}의 비밀번호를 입력하세요.\n\n2단계 인증을 쓰거나 메일 전용 비밀번호를 "
+                         "만들었다면 그 비밀번호를 입력하세요. macOS 키체인에만 저장됩니다.", "")
 
     def sending(self, options: list[str]) -> int:
         return options.index(self._run(self.CHOOSE, SENDING_HELP, *options))
@@ -1288,7 +1317,7 @@ class TkWindow:
 
         tkinter.Button(frame, text=button, width=12, command=submit).pack(anchor="e", pady=(12, 0))
         root.bind("<Return>", submit)
-        root.after(600_000, root.destroy)
+        root.after(1_800_000, root.destroy)
         root.after(100, root.focus_force)
         self.opened(root, submit)
         root.mainloop()
@@ -1299,22 +1328,34 @@ class TkWindow:
     def opened(self, root, submit):
         """시험에서 창을 조작하는 자리."""
 
-    def credentials(self, user: str, problem: str) -> tuple[str, str]:
+    def _entry(self, text: str, value: str = "", problem: str = "", **options) -> str:
         def build(tk, frame):
             if problem:
                 tk.Label(frame, text=problem, fg="#b00020", wraplength=380, justify="left").pack(anchor="w")
-            tk.Label(frame, text="하이웍스 메일 주소").pack(anchor="w", pady=(6, 0))
-            address = tk.Entry(frame, width=46)
-            address.insert(0, user)
-            address.pack()
-            tk.Label(frame, text="비밀번호 (메일 전용 비밀번호를 만들었다면 그 비밀번호)").pack(
-                anchor="w", pady=(8, 0))
-            password = tk.Entry(frame, width=46, show="●")
-            password.pack()
-            tk.Label(frame, text="Windows 자격 증명 관리자에만 저장됩니다.", fg="#666666").pack(anchor="w")
-            (password if user else address).focus_set()
-            return lambda: (address.get().strip(), password.get())
+            tk.Label(frame, text=text, wraplength=380, justify="left").pack(anchor="w", pady=(6, 4))
+            entry = tk.Entry(frame, width=46, **options)
+            entry.insert(0, value)
+            entry.pack()
+            entry.focus_set()
+            return entry.get
         return self._form(build)
+
+    def address(self, user: str, problem: str) -> str:
+        return self._entry("하이웍스 메일 주소를 입력하세요.", user, problem).strip()
+
+    def pop3(self, url: str, problem: str):
+        def build(tk, frame):
+            if problem:
+                tk.Label(frame, text=problem, fg="#b00020", wraplength=440, justify="left").pack(anchor="w")
+            tk.Label(frame, text=POP3_HELP, wraplength=440, justify="left").pack(anchor="w")
+            tk.Button(frame, text="하이웍스 열기", command=lambda: webbrowser.open(url)).pack(
+                anchor="w", pady=(10, 0))
+            return lambda: True
+        self._form(build, "켰습니다")
+
+    def password(self, user: str) -> str:
+        return self._entry(f"{user}의 비밀번호를 입력하세요. 2단계 인증을 쓰거나 메일 전용 비밀번호를 만들었다면 "
+                           "그 비밀번호를 입력하세요. Windows 자격 증명 관리자에만 저장됩니다.", show="●")
 
     def sending(self, options: list[str]) -> int:
         def build(tk, frame):
@@ -1346,18 +1387,21 @@ def sign_in(screen, user: str) -> tuple[str, int]:
     """접속이 확인된 비밀번호만 저장한다."""
     problem = ""
     for _ in range(3):
-        user, password = screen.credentials(user, problem)
-        if not ADDRESS.fullmatch(user):
-            problem = "메일 주소 형식이 아닙니다. 예: me@example.com"
-        elif not password:
+        user = screen.address(user, problem)
+        while not ADDRESS.fullmatch(user):
+            user = screen.address(user, "메일 주소 형식이 아닙니다. 예: me@example.com")
+        # 공식 매뉴얼에 나온 회사별 로그인 주소
+        screen.pop3(f"https://login.office.hiworks.com/{user.partition('@')[2]}", problem)
+        password = screen.password(user)
+        if not password:
             problem = "비밀번호가 비어 있습니다."
-        else:
-            try:
-                count = Mailbox(user, password).count()
-                store_password(user, password)
-                return user, count
-            except UserError as error:
-                problem = str(error)
+            continue
+        try:
+            count = Mailbox(user, password).count()
+            store_password(user, password)
+            return user, count
+        except UserError as error:
+            problem = str(error)
     message = f"{problem}\n연결하지 않고 끝냈습니다. 문제를 해결한 뒤 다시 실행하세요."
     finish(screen, message)
     raise UserError(message)
@@ -1372,7 +1416,6 @@ def finish(screen, text: str):
 
 def setup(screen, user: str, allow_send_to: list[str], scan_limit: int, attach_from: list[str] = ()):
     print("하이웍스 메일을 ChatGPT 데스크톱 앱(Codex)에 연결합니다.\n"
-          "하이웍스 웹의 메일 환경설정 > 기본 설정 > POP3/SMTP 설정이 '사용 함'이어야 합니다.\n"
           "조회한 메일 내용은 OpenAI로 전송되니 회사 보안 규정도 확인하세요.\n", flush=True)
     user, count = sign_in(screen, user)
     print(f"접속 성공: 받은 메일 {count}통", flush=True)
@@ -1395,7 +1438,7 @@ def setup(screen, user: str, allow_send_to: list[str], scan_limit: int, attach_f
           "이제 ChatGPT 앱(또는 Codex)을 완전히 종료했다가 다시 열고,\n"
           "새 대화에서 '하이웍스 최근 메일 5개 보여줘'라고 해 보세요.\n"
           "새 버전을 내려받거나 비밀번호를 바꿨다면 setup을 다시 실행하세요.", flush=True)
-    finish(screen, "연결했습니다.\n\nChatGPT 앱을 완전히 종료했다가 다시 열고, 새 대화에서 "
+    finish(screen, f"연결했습니다. 받은 메일 {count}통을 볼 수 있습니다.\n\nChatGPT 앱을 완전히 종료했다가 다시 열고, 새 대화에서 "
                    "'하이웍스 최근 메일 5개 보여줘'라고 말해 보세요.")
 
 
