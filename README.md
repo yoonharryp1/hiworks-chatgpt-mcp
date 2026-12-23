@@ -35,7 +35,7 @@ https://github.com/yoonharryp1/hiworks-chatgpt-mcp 를 이 컴퓨터에 내려�
 
 > [!IMPORTANT]
 > ChatGPT 웹, 휴대폰, 앱의 일반 채팅에서는 연결되지 않습니다. 내 컴퓨터의 프로그램을 실행할 수 없기 때문입니다.
-> OAuth, 워크스페이스 앱 등록, 서버 구축이 필요하다는 답이 나오면 Codex가 아닌 곳에서 물어본 것입니다. 이 방식에는 모두 필요 없습니다.
+> OAuth, 터널, API 키, 워크스페이스 앱 등록이 필요하다는 답이 나오면 Codex가 아닌 곳에서 물어본 것입니다. 이 방식에는 모두 필요 없습니다.
 
 회사에서 여럿이 쓸 때도 **각자 자기 컴퓨터에서 자기 계정으로** 한 번씩 연결합니다. 비밀번호와 메일이 각자의 컴퓨터에서만 처리되어 다른 직원의 메일은 볼 수 없습니다.
 
@@ -113,56 +113,15 @@ ChatGPT가 하이웍스의 보낸 메일함에서 최근 메일을 내려받고,
 
 하이웍스는 외부 프로그램에 보낸 편지함을 제공하지 않습니다([공식 안내](https://customer.gabia.com/manual/hiworks/3460/20100)). 대신 이 도구로 보낸 메일은 사본이 내 받은 메일함에 자동으로 오고, `list_sent`로 찾을 수 있습니다. **하이웍스 웹이나 앱에서 직접 보낸 메일은 조회할 수 없습니다.**
 
-## ChatGPT 웹에서 쓰기 (고급)
+## ChatGPT 웹과 터널
 
-웹의 ChatGPT는 내 컴퓨터의 설정을 읽지 못하므로 OpenAI Secure MCP Tunnel이 필요합니다. 아래는 macOS 기준입니다.
+**이 서버는 각자 자기 컴퓨터에서만 씁니다. 터널로 연결하거나 워크스페이스에 등록하지 마세요.** ChatGPT 웹에서 쓰려면 터널을 회사 워크스페이스에 연결해야 하는데, 이 서버는 누가 요청했는지 구분하지 못합니다. 그 앱을 쓸 수 있는 사람이 내 메일을 읽고 내 이름으로 보낼 수 있습니다.
 
-- 사용자 지정 MCP 서버를 추가할 수 있는 ChatGPT 계정. 요금제와 관리자 설정에 따라 메뉴가 없을 수 있습니다.
-- [OpenAI Platform의 터널](https://platform.openai.com/settings/organization/tunnels)과 Tunnels **Read + Use** 권한만 가진 API 키
+이미 그렇게 연결했다면 이 순서로 지우세요. 컴퓨터에 해 둔 연결은 그대로 남습니다.
 
-아래의 `me@example.com`, 경로, 터널 ID는 자기 것으로 바꾸세요. 경로에는 공백이 없는 편이 안전합니다.
-
-1. 비밀번호를 macOS 키체인에 저장합니다. 비밀번호는 화면에서 직접 입력합니다.
-
-   ```bash
-   python3 hiworks_mail_mcp.py login --user me@example.com
-   ```
-
-2. 접속을 확인합니다. 메일 수만 표시합니다.
-
-   ```bash
-   python3 hiworks_mail_mcp.py check --user me@example.com
-   ```
-
-3. OpenAI 터널 클라이언트를 설치합니다.
-
-   ```bash
-   brew install openai/tools/tunnel-client
-   ```
-
-4. 터널 API 키를 입력합니다(zsh 기준, 입력 내용은 화면과 명령 기록에 남지 않습니다).
-
-   ```bash
-   read -s "CONTROL_PLANE_API_KEY?API 키: " && export CONTROL_PLANE_API_KEY
-   ```
-
-5. 프로필을 만들고 점검한 뒤 실행합니다.
-
-   ```bash
-   tunnel-client init --sample sample_mcp_stdio_local --profile hiworks --tunnel-id tunnel_내터널ID --mcp-command "python3 /절대경로/hiworks_mail_mcp.py serve --user me@example.com"
-   ```
-
-   ```bash
-   tunnel-client doctor --profile hiworks --explain
-   ```
-
-   ```bash
-   tunnel-client run --profile hiworks
-   ```
-
-6. [ChatGPT Plugins](https://chatgpt.com/plugins)에서 **+ → Add custom MCP server**를 누르고, Connection은 **Tunnel**, 인증은 없음으로 선택합니다.
-
-`tunnel-client run`이 켜져 있는 동안에만 ChatGPT가 메일을 조회할 수 있습니다. 예약 메일까지 쓰려면 먼저 위의 연결하기를 마쳐야 합니다. 발송 승인은 ChatGPT 웹의 설정을 따르므로, 읽기만 하려면 `serve` 뒤에 `--read-only`를 붙이세요.
+1. `tunnel-client`가 켜져 있으면 종료합니다.
+2. [ChatGPT 플러그인](https://chatgpt.com/plugins)에서 하이웍스 플러그인을 삭제합니다. 게시했다면 관리자가 게시도 내려야 합니다.
+3. [터널 설정](https://platform.openai.com/settings/organization/tunnels)에서 그 터널을, [API 키](https://platform.openai.com/settings/organization/api-keys)에서 터널용으로 만든 키를 삭제합니다.
 
 ## 보안
 
@@ -174,7 +133,7 @@ ChatGPT가 하이웍스의 보낸 메일함에서 최근 메일을 내려받고,
 알고 있어야 할 점:
 
 - **조회한 메일 내용은 OpenAI로 전송됩니다.** 회사 메일이라면 사내 보안 규정을 먼저 확인하세요.
-- **이 서버에는 사용자 구분이 없습니다.** 연결한 플러그인이나 터널을 다른 사람과 공유하면 그 사람도 내 메일을 읽을 수 있습니다. 워크스페이스에 게시하지 마세요.
+- **이 서버에는 사용자 구분이 없습니다.** [터널이나 워크스페이스에 연결하지 마세요.](#chatgpt-웹과-터널)
 - 메일 속 악성 지시문(프롬프트 인젝션)을 완전히 막을 수는 없습니다. 승인하기 전에 받는 사람과 내용, 첨부파일을 매번 확인하고 "항상 허용"은 쓰지 마세요. 읽기만 하려면 `setup --read-only`로 연결하세요.
 - 저장한 비밀번호는 같은 컴퓨터 계정으로 실행되는 다른 프로그램도 읽을 수 있습니다.
 
