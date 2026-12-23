@@ -117,3 +117,7 @@ python3 -m unittest discover -s tests
 ```bash
 python3 hiworks_mail_mcp.py logout --user me@example.com
 ```
+
+## 라이선스
+
+[MIT](LICENSE)
