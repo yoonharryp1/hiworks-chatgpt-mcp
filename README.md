@@ -1,4 +1,4 @@
-# hiworks-chatgpt-mcp
+# hiworks-mail-mcp
 
 ChatGPT에서 내 하이웍스 메일을 찾아 읽고, 답장을 쓰고, 예약해서 보내는 개인용 MCP 서버입니다.
 하이웍스나 OpenAI의 공식 제품이 아닙니다.
@@ -28,7 +28,7 @@ ChatGPT 데스크톱 앱 · Codex ── 내 컴퓨터(이 서버) ── 하이
 **ChatGPT 데스크톱 앱**에서 왼쪽 위 메뉴를 **Codex**로 바꾸고, 입력창 위가 **이 컴퓨터**인지 확인한 뒤 이 문장을 붙여넣으세요. 저장소를 미리 내려받지 않아도 됩니다.
 
 ```text
-https://github.com/yoonharryp1/hiworks-chatgpt-mcp 를 이 컴퓨터에 내려받고, 그 안의 AGENTS.md대로 하이웍스를 연결해줘.
+https://github.com/yoonharryp1/hiworks-mail-mcp 를 이 컴퓨터에 내려받고, 그 안의 AGENTS.md대로 하이웍스를 연결해줘.
 ```
 
 이미 내려받았다면 앱에서 그 폴더를 열고 "하이웍스 연결해줘"라고만 해도 됩니다.
