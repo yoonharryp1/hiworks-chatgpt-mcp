@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 10
     env:
       # 설치된 Python이 없는 PC처럼 시험한다.
-      RUN: ${{ runner.os == 'Windows' && 'cmd //c connect.cmd' || 'env PATH=/usr/bin:/bin sh connect.command' }}
+      RUN: ${{ matrix.os == 'windows-latest' && 'cmd //c connect.cmd' || 'env PATH=/usr/bin:/bin sh connect.command' }}
     defaults:
       run:
         shell: bash
