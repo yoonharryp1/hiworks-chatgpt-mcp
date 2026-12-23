@@ -33,7 +33,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 POP3_HOST, POP3_PORT = "pop3s.hiworks.com", 995
 SMTP_HOST, SMTP_PORT = "smtps.hiworks.com", 465
 KEYCHAIN_SERVICE = "hiworks-chatgpt-mcp"
@@ -397,13 +397,12 @@ def describe(files) -> list[dict]:
     return [{"name": name, "bytes": len(data)} for name, data in files]
 
 
-ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)")
+ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+")
 
 
 class Sender:
-    def __init__(self, user: str, password: str, allowed_domains: list[str]):
+    def __init__(self, user: str, password: str):
         self.user, self._password = user, password
-        self.allowed = {d.lower().lstrip("@") for d in allowed_domains}
 
     def check(self, to: list[str], cc: list[str], subject: str):
         recipients = to + cc
@@ -412,11 +411,8 @@ class Sender:
         if len(recipients) > MAX_RECIPIENTS:
             raise UserError(f"받는 사람은 한 번에 {MAX_RECIPIENTS}명까지입니다.")
         for address in recipients:
-            match = ADDRESS.fullmatch(address)
-            if not match:
+            if not ADDRESS.fullmatch(address):
                 raise UserError(f"메일 주소 형식이 아닙니다: {address!r}")
-            if "*" not in self.allowed and match.group(1).lower() not in self.allowed:
-                raise UserError(f"허용되지 않은 도메인이라 보내지 않았습니다: {address}")
         if "\n" in subject or "\r" in subject:
             raise UserError("제목에는 줄바꿈을 넣을 수 없습니다.")
 
@@ -1119,13 +1115,13 @@ def install_copy() -> Path:
     return target
 
 
-def server_table(program: Path, user: str, allow_send_to: list[str], scan_limit: int,
+def server_table(program: Path, user: str, scan_limit: int, read_only: bool = False,
                  attach_from: list[str] = ()) -> str:
     args = [str(program), "serve", "--user", user]
     if scan_limit != 500:
         args += ["--scan-limit", str(scan_limit)]
-    for domain in allow_send_to:
-        args += ["--allow-send-to", domain]
+    if read_only:
+        args.append("--read-only")
     for folder in attach_from:
         args += ["--attach-from", folder]
     quote = lambda value: json.dumps(value, ensure_ascii=False)  # TOML 기본 문자열과 호환
@@ -1171,12 +1167,12 @@ def read_config(path: Path) -> str:
         raise UserError(f"설정 파일을 읽을 수 없어 고치지 않았습니다: {path}")
 
 
-def register(user: str, allow_send_to: list[str], scan_limit: int,
+def register(user: str, scan_limit: int, read_only: bool = False,
              attach_from: list[str] = ()) -> Path:
     path = codex_config()
     rest = without_server(read_config(path)).rstrip()
     write_config(path, (rest + "\n\n" if rest else "")
-                 + server_table(install_copy(), user, allow_send_to, scan_limit, attach_from))
+                 + server_table(install_copy(), user, scan_limit, read_only, attach_from))
     return path
 
 
@@ -1191,8 +1187,6 @@ def unregister() -> bool:
 
 # ---------------------------------------------------------------- 명령줄
 
-SENDING = ("켜지 않음 (읽기만)", "우리 회사 주소({domain})로만 보내기", "모든 주소로 보내기")
-SENDING_HELP = "메일 보내기와 예약도 켤까요? 켜도 보낼 때마다 ChatGPT가 승인을 요청합니다."
 TITLE = "하이웍스 연결"
 POP3_HELP = """먼저 하이웍스에서 POP3/SMTP를 켜야 합니다. 처음에는 꺼져 있습니다.
 
@@ -1222,15 +1216,6 @@ class Terminal:
     def password(self, user: str) -> str:
         return getpass.getpass("비밀번호(입력해도 화면에 보이지 않음): ")
 
-    def sending(self, options: list[str]) -> int:
-        print(f"\n{SENDING_HELP}")
-        for number, option in enumerate(options, 1):
-            print(f"  {number}) {option}")
-        while True:
-            choice = input("번호를 입력하세요 [1]: ").strip() or "1"
-            if choice in ("1", "2", "3"):
-                return int(choice) - 1
-
     def finish(self, text: str):
         """결과는 이미 터미널에 나와 있다."""
 
@@ -1255,14 +1240,6 @@ end run"""
   tell current application to activate
   display dialog (item 1 of argv) with title "하이웍스 연결" buttons {"확인"} default button 1 giving up after 120
 end run"""
-    CHOOSE = """on run argv
-  tell current application to activate
-  set r to choose from list (rest of argv) with title "하이웍스 연결" with prompt (item 1 of argv) ¬
-    default items {item 2 of argv} OK button name "연결" cancel button name "취소"
-  if r is false then error number -128
-  return item 1 of r
-end run"""
-
     @staticmethod
     def _run(script: str, *args: str) -> str:
         done = subprocess.run(["/usr/bin/osascript", "-", *args], input=script,
@@ -1286,9 +1263,6 @@ end run"""
         return self._run(self.ASK % " with hidden answer",
                          f"{user}의 비밀번호를 입력하세요.\n\n2단계 인증을 쓰거나 메일 전용 비밀번호를 "
                          "만들었다면 그 비밀번호를 입력하세요. macOS 키체인에만 저장됩니다.", "")
-
-    def sending(self, options: list[str]) -> int:
-        return options.index(self._run(self.CHOOSE, SENDING_HELP, *options))
 
     def finish(self, text: str):
         self._run(self.TELL, text)
@@ -1357,15 +1331,6 @@ class TkWindow:
         return self._entry(f"{user}의 비밀번호를 입력하세요. 2단계 인증을 쓰거나 메일 전용 비밀번호를 만들었다면 "
                            "그 비밀번호를 입력하세요. Windows 자격 증명 관리자에만 저장됩니다.", show="●")
 
-    def sending(self, options: list[str]) -> int:
-        def build(tk, frame):
-            tk.Label(frame, text=SENDING_HELP, wraplength=380, justify="left").pack(anchor="w")
-            choice = tk.IntVar(frame, 0)
-            for number, option in enumerate(options):
-                tk.Radiobutton(frame, text=option, variable=choice, value=number).pack(anchor="w")
-            return choice.get
-        return self._form(build)
-
     def finish(self, text: str):
         def build(tk, frame):
             tk.Label(frame, text=text, wraplength=380, justify="left").pack(anchor="w")
@@ -1414,26 +1379,25 @@ def finish(screen, text: str):
         pass  # 결과 창을 그냥 닫은 경우
 
 
-def setup(screen, user: str, allow_send_to: list[str], scan_limit: int, attach_from: list[str] = ()):
+def set_up_schedule(user: str, read_only: bool = False):
+    remove_scheduler()
+    if read_only:
+        print("읽기 전용으로 연결했습니다.")
+        return
+    try:
+        install_scheduler([str(install_copy()), "send-due", "--user", user])
+        print("메일을 보낼 때마다 ChatGPT가 승인을 요청합니다. 예약 메일은 컴퓨터가 켜져 있을 때 보냅니다.")
+    except UserError as error:
+        print(error)
+
+
+def setup(screen, user: str, scan_limit: int, read_only: bool = False, attach_from: list[str] = ()):
     print("하이웍스 메일을 ChatGPT 데스크톱 앱(Codex)에 연결합니다.\n"
           "조회한 메일 내용은 OpenAI로 전송되니 회사 보안 규정도 확인하세요.\n", flush=True)
     user, count = sign_in(screen, user)
     print(f"접속 성공: 받은 메일 {count}통", flush=True)
-    if not allow_send_to:
-        domain = user.partition("@")[2]
-        choice = screen.sending([option.format(domain=domain) for option in SENDING])
-        allow_send_to = [[], [domain], ["*"]][choice]
-    path = register(user, allow_send_to, scan_limit, attach_from)
-    remove_scheduler()
-    if allow_send_to:
-        command = [str(install_copy()), "send-due", "--user", user]
-        for domain in allow_send_to:
-            command += ["--allow-send-to", domain]
-        try:
-            install_scheduler(command)
-            print("메일 보내기와 예약을 켰습니다. 예약 메일은 컴퓨터가 켜져 있을 때 보냅니다.")
-        except UserError as error:
-            print(error)
+    path = register(user, scan_limit, read_only, attach_from)
+    set_up_schedule(user, read_only)
     print(f"등록 완료: {path}\n\n"
           "이제 ChatGPT 앱(또는 Codex)을 완전히 종료했다가 다시 열고,\n"
           "새 대화에서 '하이웍스 최근 메일 5개 보여줘'라고 해 보세요.\n"
@@ -1449,8 +1413,7 @@ def main(argv=None) -> int:
                              "check: 접속 확인 / serve: MCP 서버 실행 / send-due: 시간이 된 예약 메일 발송(자동 실행용)")
     parser.add_argument("--user", help="하이웍스 메일 주소")
     parser.add_argument("--scan-limit", type=int, default=500, help="검색할 최근 메일 수 (기본 500)")
-    parser.add_argument("--allow-send-to", action="append", default=[], metavar="DOMAIN",
-                        help="발송을 허용할 도메인. 여러 번 지정 가능, '*'는 전체. 없으면 발송 기능이 꺼진다")
+    parser.add_argument("--read-only", action="store_true", help="메일 보내기와 예약 기능을 뺀다")
     parser.add_argument("--attach-from", action="append", default=[], metavar="FOLDER",
                         help="홈 폴더 밖에서 첨부를 허용할 폴더. 여러 번 지정 가능")
     parser.add_argument("--window", action="store_true", help="터미널 대신 입력 창을 띄운다 (setup, login)")
@@ -1463,8 +1426,8 @@ def main(argv=None) -> int:
         parser.error("--scan-limit은 1 이상이어야 합니다.")
     try:
         if args.command == "setup":
-            setup(choose_screen(args.window), args.user or "", args.allow_send_to, args.scan_limit,
-                  args.attach_from)
+            setup(choose_screen(args.window), args.user or "", args.scan_limit,
+                  args.read_only, args.attach_from)
         elif args.command == "login":
             sign_in(choose_screen(args.window), args.user or "")
             print("접속을 확인하고 비밀번호를 저장했습니다.")
@@ -1481,10 +1444,10 @@ def main(argv=None) -> int:
             print(f"접속 성공: 받은 메일 {Mailbox(args.user, load_password(args.user)).count()}통")
         elif args.command == "send-due":
             Outbox(args.user).send_due(
-                lambda: Sender(args.user, load_password(args.user), args.allow_send_to))
+                lambda: Sender(args.user, load_password(args.user)))
         else:
             password = load_password(args.user)
-            sender = Sender(args.user, password, args.allow_send_to) if args.allow_send_to else None
+            sender = None if args.read_only else Sender(args.user, password)
             Server(Mailbox(args.user, password, args.scan_limit), sender,
                    Attachments(args.attach_from)).serve(sys.stdin.buffer, sys.stdout.buffer)
         return 0

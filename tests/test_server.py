@@ -74,8 +74,8 @@ class Base(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def server(self, allow=(), password=fakes.PASSWORD, **options):
-        sender = app.Sender(fakes.USER, password, list(allow)) if allow else None
+    def server(self, sending=False, password=fakes.PASSWORD, **options):
+        sender = app.Sender(fakes.USER, password) if sending else None
         return app.Server(app.Mailbox(fakes.USER, password, **options), sender)
 
     def call(self, server, name, **arguments):
@@ -154,7 +154,7 @@ class Safety(Base):
         self.assertNotIn("PASS", self.pop.commands)
 
     def test_password_never_appears_in_output(self):
-        good, bad = self.server(allow=["example.com"]), self.server(password="wrong-pw-123")
+        good, bad = self.server(sending=True), self.server(password="wrong-pw-123")
         out = json.dumps([good.handle({"id": 1, "method": "tools/list"}),
                           self.ok(good, "list_mail"), self.call(bad, "list_mail"),
                           self.call(bad, "fetch", id="uid-1")], ensure_ascii=False)
@@ -166,10 +166,9 @@ class Safety(Base):
             "name": "send_mail", "arguments": {"to": ["a@example.com"], "subject": "s", "body": "b"}}})
         self.assertIn("error", reply)
 
-    def test_send_only_to_allowed_domains(self):
-        server = self.server(allow=["example.com"])
-        for bad in ("x@evil.example", "x@sub.example.com", "x@example.com.evil.example",
-                    "a@example.com, x@evil.example", "A <a@example.com>", "a@example.com\r\nBcc: x@e.co"):
+    def test_send_refuses_malformed_recipients(self):
+        server = self.server(sending=True)
+        for bad in ("x", "x@localhost", "a@example.com, x@evil.example", "A <a@example.com>", "a@example.com\r\nBcc: x@e.co"):
             for field in ({"to": [bad]}, {"to": ["a@example.com"], "cc": [bad]}):
                 self.assertTrue(self.call(server, "send_mail", subject="s", body="b", **field)["isError"], bad)
         self.assertTrue(self.call(server, "send_mail", to=["a@example.com"],
@@ -177,15 +176,15 @@ class Safety(Base):
         self.assertEqual(self.smtp.commands, [])
 
     def test_send_with_non_ascii_password_explains_itself(self):
-        result = self.call(self.server(allow=["example.com"], password="비번"), "send_mail",
+        result = self.call(self.server(sending=True, password="비번"), "send_mail",
                            to=["a@example.com"], subject="s", body="b")
         self.assertIn("비밀번호에", result["content"][0]["text"])
         self.assertEqual(self.smtp.sent, [])
 
     def test_send_works(self):
-        got = self.ok(self.server(allow=["example.com"]), "send_mail", to=["b@EXAMPLE.com"],
+        got = self.ok(self.server(sending=True), "send_mail", to=["b@other.example"],
                       cc=["c@example.com"], subject="안녕하세요", body="본문\n.점")
-        self.assertEqual(got, {"accepted": ["b@EXAMPLE.com", "c@example.com"], "refused": [],
+        self.assertEqual(got, {"accepted": ["b@other.example", "c@example.com"], "refused": [],
                                "copy_in_inbox": True, "attachments": []})
         sent = email.message_from_bytes(self.smtp.sent[0], policy=policy.default)
         self.assertEqual((sent["Subject"], sent["From"]), ("안녕하세요", fakes.USER))
@@ -194,7 +193,7 @@ class Safety(Base):
         self.assertNotIn("user@example.com", sent["To"] + sent["Cc"])
 
     def test_reply_keeps_thread(self):
-        self.ok(self.server(allow=["example.com"]), "send_mail", to=["b@example.com"],
+        self.ok(self.server(sending=True), "send_mail", to=["b@example.com"],
                 subject="Re: x", body="b", reply_to_id="uid-16")
         sent = email.message_from_bytes(self.smtp.sent[0], policy=policy.default)
         self.assertEqual(sent["In-Reply-To"], "<m2@example.com>")
@@ -210,7 +209,7 @@ class Attaching(Base):
         patch = mock.patch.object(app.Path, "home", lambda: self.user_home)
         patch.start()
         self.addCleanup(patch.stop)
-        self.app = self.server(allow=["example.com"])
+        self.app = self.server(sending=True)
         self.app.outbox.send_due(lambda: None)
 
     def file(self, name, data=b"x"):
@@ -260,7 +259,7 @@ class Attaching(Base):
     def test_scheduled_attachment_is_a_snapshot_and_is_removed_after(self):
         path = self.file("Documents/a.pdf", b"original")
         when = datetime.now(app.KST) + timedelta(hours=1)
-        make = lambda: app.Sender(fakes.USER, fakes.PASSWORD, ["example.com"])
+        make = lambda: app.Sender(fakes.USER, fakes.PASSWORD)
         for cancel in (False, True):
             Path(path).write_bytes(b"original")
             result = self.send(path, name="schedule_mail", send_at=when.strftime("%Y-%m-%dT%H:%M"))
@@ -278,13 +277,13 @@ class Attaching(Base):
 class Scheduling(Base):
     def setUp(self):
         super().setUp()
-        self.app = self.server(allow=["example.com"])
+        self.app = self.server(sending=True)
         self.box = self.app.outbox
         self.now = datetime.now(app.KST)
         self.run_due(self.now)
 
-    def run_due(self, now, allow=("example.com",), password=fakes.PASSWORD):
-        self.box.send_due(lambda: app.Sender(fakes.USER, password, list(allow)), now)
+    def run_due(self, now, password=fakes.PASSWORD):
+        self.box.send_due(lambda: app.Sender(fakes.USER, password), now)
 
     def book(self, minutes=60, **extra):
         when = (self.now + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M")
@@ -337,16 +336,11 @@ class Scheduling(Base):
         self.assertEqual(sorted(self.state()), sorted([(first, "unknown"), (second, "unknown")]))
         self.assertEqual(self.smtp.sent, [])
 
-    def test_allowed_domains_are_checked_again_when_sending(self):
-        id = self.book()
-        self.run_due(self.now + timedelta(minutes=61), allow=["other.example"])
-        self.assertEqual((self.state(), self.smtp.sent), ([(id, "failed")], []))
-
     def test_rejects_bad_requests(self):
         good = {"to": ["a@example.com"], "subject": "s", "body": "b", "send_at": "2099-01-01T09:00"}
         soon = (self.now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
         for change in ({}, {"send_at": "2020-01-01T09:00"}, {"send_at": "내일 9시"},
-                       {"send_at": "2027-02-30T09:00"}, {"send_at": soon, "to": ["a@evil.example"]}):
+                       {"send_at": "2027-02-30T09:00"}, {"send_at": soon, "to": ["a@b.example, c@d.example"]}):
             self.assertTrue(self.call(self.app, "schedule_mail", **{**good, **change})["isError"], change)
         old = time.time() - 3600
         os.utime(self.box.folder / "last-run", (old, old))
@@ -403,18 +397,17 @@ class Setup(Base):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def run_setup(self, answers, sending=0, screen=None):
+    def run_setup(self, answers, screen=None, **options):
         if screen is None:
             screen = mock.Mock()
             screen.address.side_effect = [a for a, _ in answers]
             screen.password.side_effect = [b for _, b in answers if b]
-            screen.sending.return_value = sending
         self.screen = screen
         with mock.patch.object(app, "store_password") as self.store, \
                 mock.patch.object(app, "remove_scheduler"), \
                 mock.patch.object(app, "install_scheduler") as self.scheduler, \
                 mock.patch("sys.stdout", io.StringIO()) as out:
-            app.setup(screen, "", [], 500)
+            app.setup(screen, "", 500, **options)
         return out.getvalue()
 
     def test_setup_retries_and_stores_only_a_working_password(self):
@@ -424,16 +417,15 @@ class Setup(Base):
         self.assertEqual(self.screen.pop3.call_args.args[0], "https://login.office.hiworks.com/example.com")
         text = self.config.read_text("utf-8")
         self.assertIn("[mcp_servers.hiworks_mail]", text)
-        self.assertNotIn("allow-send-to", text)
         self.assertNotIn(fakes.PASSWORD, text + out)
-        self.scheduler.assert_not_called()
+        self.assertNotIn("--read-only", text)
+        self.assertEqual(self.scheduler.call_args.args[0][1:], ["send-due", "--user", fakes.USER])
         self.assertTrue((self.home / "hiworks_mail_mcp.py").exists())
 
-    def test_setup_can_turn_on_sending(self):
-        self.run_setup([(fakes.USER, fakes.PASSWORD)], sending=1)
-        self.assertIn('"--allow-send-to", "example.com"]', self.config.read_text("utf-8"))
-        self.assertEqual(self.scheduler.call_args.args[0][1:],
-                         ["send-due", "--user", fakes.USER, "--allow-send-to", "example.com"])
+    def test_setup_read_only(self):
+        self.run_setup([(fakes.USER, fakes.PASSWORD)], read_only=True)
+        self.assertIn('"--read-only"]', self.config.read_text("utf-8"))
+        self.scheduler.assert_not_called()
 
     def test_setup_failure_registers_nothing(self):
         canceled = mock.Mock()
@@ -446,10 +438,10 @@ class Setup(Base):
             self.assertFalse(self.config.exists())
 
     def test_terminal_screen(self):
-        with mock.patch("builtins.input", side_effect=[fakes.USER, "", "9", "3"]), \
+        with mock.patch("builtins.input", side_effect=[fakes.USER, ""]), \
                 mock.patch.object(app.getpass, "getpass", return_value=fakes.PASSWORD):
             self.run_setup(None, screen=app.Terminal())
-        self.assertIn('"--allow-send-to", "*"]', self.config.read_text("utf-8"))
+        self.assertIn(f'"{fakes.USER}"]', self.config.read_text("utf-8"))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows 전용")
     def test_windows_window(self):
@@ -460,13 +452,10 @@ class Setup(Base):
                         if entry.winfo_class() == "Entry":
                             entry.delete(0, "end")
                             entry.insert(0, fakes.PASSWORD if entry["show"] else fakes.USER)
-                    for w in root.winfo_children()[0].winfo_children():
-                        if w.winfo_class() == "Radiobutton" and "example.com" in w["text"]:
-                            w.invoke()
                     submit()
                 root.after(200, fill)
         self.run_setup(None, screen=Robot())
-        self.assertIn('"--allow-send-to", "example.com"]', self.config.read_text("utf-8"))
+        self.assertIn(f'"{fakes.USER}"]', self.config.read_text("utf-8"))
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS 전용")
     def test_mac_window_passes_answers_and_cancel(self):
@@ -483,7 +472,7 @@ class Setup(Base):
                 mock.patch.object(app.webbrowser, "open") as opened:
             app.MacWindow().pop3("https://example.com", "")
         opened.assert_called_once_with("https://example.com")
-        for script in (app.MacWindow.ASK % "", app.MacWindow.ASK % " with hidden answer", app.MacWindow.CHOOSE, app.MacWindow.GUIDE,
+        for script in (app.MacWindow.ASK % "", app.MacWindow.ASK % " with hidden answer", app.MacWindow.GUIDE,
                        app.MacWindow.TELL):
             built = app.subprocess.run(["/usr/bin/osacompile", "-o", str(self.home / "x.scpt"), "-"],
                                        input=script, text=True, capture_output=True, encoding="utf-8")
@@ -505,8 +494,8 @@ class Setup(Base):
                  '\r\n[mcp_servers.hiworks_mail]\r\ncommand = "old"\r\n[mcp_servers.hiworks_mail.env]\r\nA = "1"\r\n'
                  '\r\n[projects."/a/b"]\r\ntrust_level = "trusted"')
         self.config.write_bytes(other.encode())
-        app.register(fakes.USER, ["example.com"], 500)
-        app.register(fakes.USER, ["example.com"], 500)
+        app.register(fakes.USER, 500)
+        app.register(fakes.USER, 500)
         text = self.config.read_bytes().decode()
         self.assertEqual(text.count("[mcp_servers.hiworks_mail]"), 1)
         self.assertNotIn('"old"', text)
@@ -520,7 +509,7 @@ class Setup(Base):
             table = tomllib.loads(text)["mcp_servers"]["hiworks_mail"]
             self.assertEqual(table["command"], sys.executable)
             self.assertEqual(table["args"], [str(self.home / "hiworks_mail_mcp.py"), "serve", "--user",
-                                             fakes.USER, "--allow-send-to", "example.com"])
+                                             fakes.USER])
         self.assertTrue(app.unregister())
         self.assertNotIn("[mcp_servers.hiworks_mail]", self.config.read_bytes().decode())
         self.assertFalse(app.unregister())
