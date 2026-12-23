@@ -19,3 +19,39 @@ jobs:
       - run: python -m unittest discover -s tests -v
         env:
           TEST_OS_SCHEDULER: ${{ runner.os != 'Linux' && '1' || '' }}
+  connect:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      # 설치된 Python이 없는 PC처럼 시험한다.
+      RUN: ${{ runner.os == 'Windows' && 'cmd //c connect.cmd' || 'env PATH=/usr/bin:/bin sh connect.command' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: 처음 실행하면 전용 Python을 내려받는다
+        run: $RUN --help
+      - name: 다시 실행하면 내려받지 않는다
+        run: |
+          $RUN --help > again.txt
+          ! grep -iE "Downloading|내려받습니다" again.txt
+      - name: 전용 Python으로 전체 시험
+        run: |
+          P="$HOME/.hiworks-chatgpt-mcp/python"
+          if [ -x "$P/python.exe" ]; then P="$P/python.exe"; else P="$P/bin/python3"; fi
+          "$P" -m unittest discover -s tests -v
+      - name: 실제 하이웍스 서버의 인증서를 확인한다
+        run: |
+          HIWORKS_PASSWORD=wrong $RUN check --user nobody@example.com 2>&1 | tee check.txt || true
+          ! grep -q "인증서" check.txt
+      - name: 바뀐 파일은 실행하지 않는다
+        run: |
+          rm -rf "$HOME/.hiworks-chatgpt-mcp/python"
+          sed -i.bak -E 's/(sha256=|SHA256=)[0-9a-f]{4}/\10000/' connect.cmd connect.command
+          if $RUN --help; then exit 1; fi
+          test ! -e "$HOME/.hiworks-chatgpt-mcp/python"

@@ -474,7 +474,8 @@ class Setup(Base):
             self.assertNotIn(" pa ss ", str(run.call_args_list))
         with osascript(1, err="execution error: (-128)"), self.assertRaises(app.Canceled):
             app.MacWindow().credentials("", "")
-        for script in (app.MacWindow.ASK % "", app.MacWindow.ASK % " with hidden answer", app.MacWindow.CHOOSE):
+        for script in (app.MacWindow.ASK % "", app.MacWindow.ASK % " with hidden answer", app.MacWindow.CHOOSE,
+                       app.MacWindow.TELL):
             built = app.subprocess.run(["/usr/bin/osacompile", "-o", str(self.home / "x.scpt"), "-"],
                                        input=script, text=True, capture_output=True, encoding="utf-8")
             self.assertEqual(built.returncode, 0, built.stderr)

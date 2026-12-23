@@ -1216,6 +1216,9 @@ class Terminal:
             if choice in ("1", "2", "3"):
                 return int(choice) - 1
 
+    def finish(self, text: str):
+        """결과는 이미 터미널에 나와 있다."""
+
 
 class MacWindow:
     """macOS 기본 대화 상자. 입력한 비밀번호는 이 프로그램만 받는다."""
@@ -1225,6 +1228,10 @@ class MacWindow:
     buttons {"취소", "다음"} default button 2 cancel button 1 giving up after 600%s
   if gave up of r then error number -128
   return text returned of r
+end run"""
+    TELL = """on run argv
+  tell current application to activate
+  display dialog (item 1 of argv) with title "하이웍스 연결" buttons {"확인"} default button 1 giving up after 120
 end run"""
     CHOOSE = """on run argv
   tell current application to activate
@@ -1254,11 +1261,14 @@ end run"""
     def sending(self, options: list[str]) -> int:
         return options.index(self._run(self.CHOOSE, SENDING_HELP, *options))
 
+    def finish(self, text: str):
+        self._run(self.TELL, text)
+
 
 class TkWindow:
     """Windows용 입력 창 (Python에 포함된 tkinter 사용)."""
 
-    def _form(self, build):
+    def _form(self, build, button="다음"):
         try:
             import tkinter
             root = tkinter.Tk()
@@ -1276,7 +1286,7 @@ class TkWindow:
             result.append(read())
             root.destroy()
 
-        tkinter.Button(frame, text="다음", width=12, command=submit).pack(anchor="e", pady=(12, 0))
+        tkinter.Button(frame, text=button, width=12, command=submit).pack(anchor="e", pady=(12, 0))
         root.bind("<Return>", submit)
         root.after(600_000, root.destroy)
         root.after(100, root.focus_force)
@@ -1315,6 +1325,12 @@ class TkWindow:
             return choice.get
         return self._form(build)
 
+    def finish(self, text: str):
+        def build(tk, frame):
+            tk.Label(frame, text=text, wraplength=380, justify="left").pack(anchor="w")
+            return lambda: True
+        self._form(build, "확인")
+
 
 def choose_screen(window: bool):
     if not window and sys.stdin and sys.stdin.isatty():
@@ -1342,7 +1358,16 @@ def sign_in(screen, user: str) -> tuple[str, int]:
                 return user, count
             except UserError as error:
                 problem = str(error)
-    raise UserError(f"{problem}\n연결하지 않고 끝냈습니다. 문제를 해결한 뒤 다시 실행하세요.")
+    message = f"{problem}\n연결하지 않고 끝냈습니다. 문제를 해결한 뒤 다시 실행하세요."
+    finish(screen, message)
+    raise UserError(message)
+
+
+def finish(screen, text: str):
+    try:
+        screen.finish(text)
+    except UserError:
+        pass  # 결과 창을 그냥 닫은 경우
 
 
 def setup(screen, user: str, allow_send_to: list[str], scan_limit: int, attach_from: list[str] = ()):
@@ -1369,7 +1394,9 @@ def setup(screen, user: str, allow_send_to: list[str], scan_limit: int, attach_f
     print(f"등록 완료: {path}\n\n"
           "이제 ChatGPT 앱(또는 Codex)을 완전히 종료했다가 다시 열고,\n"
           "새 대화에서 '하이웍스 최근 메일 5개 보여줘'라고 해 보세요.\n"
-          "새 버전을 내려받거나 비밀번호를 바꿨다면 setup을 다시 실행하세요.")
+          "새 버전을 내려받거나 비밀번호를 바꿨다면 setup을 다시 실행하세요.", flush=True)
+    finish(screen, "연결했습니다.\n\nChatGPT 앱을 완전히 종료했다가 다시 열고, 새 대화에서 "
+                   "'하이웍스 최근 메일 5개 보여줘'라고 말해 보세요.")
 
 
 def main(argv=None) -> int:

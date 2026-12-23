@@ -48,31 +48,18 @@ GPT가 연결 프로그램을 직접 실행합니다. 이용자가 할 일은 �
 
 ### GPT 없이 직접 연결하기
 
-이 폴더의 터미널에서 실행합니다. `--window`를 붙이면 입력 창이 뜹니다.
-
-macOS:
-
-```bash
-python3 hiworks_mail_mcp.py setup
-```
-
-Windows:
-
-```bash
-py hiworks_mail_mcp.py setup
-```
+- **Windows:** 내려받은 폴더의 `connect.cmd`를 더블클릭합니다.
+- **macOS:** 터미널에 `sh `를 치고 `connect.command` 파일을 끌어다 놓은 뒤 Enter를 누릅니다.
 
 필요한 것:
 
-- Python 3.9 이상 (추가로 설치할 Python 패키지 없음)
+- Windows 10 이상 또는 macOS. **Python은 없어도 됩니다.** 처음 연결할 때 [전용 Python](https://github.com/astral-sh/python-build-standalone)(약 20MB)을 홈 폴더의 `.hiworks-chatgpt-mcp`에만 내려받고, 관리자 권한이나 기존 Python은 쓰지 않습니다.
 - 하이웍스 웹의 메일 환경설정 > 기본 설정 > POP3/SMTP 설정을 `사용 함`으로 변경. 2단계 인증을 쓴다면 메일 전용 비밀번호도 필요
 - Codex를 쓸 수 있는 ChatGPT 계정
 
-그 밖의 운영체제에서는 `setup`을 쓸 수 없고 `HIWORKS_PASSWORD` 환경 변수를 사용해야 합니다.
-
 **`setup`은 한 번만 하면 되고, 계속 켜 둘 프로그램은 없습니다.** 서버는 ChatGPT 앱이 필요할 때 자동으로 실행합니다. 예약 메일을 쓸 때만 그 시간에 컴퓨터가 켜져 있어야 합니다.
 
-`setup`은 실행 파일을 홈 폴더의 `.hiworks-chatgpt-mcp`에 복사하므로 내려받은 폴더는 지워도 됩니다. 새 버전을 받았거나 비밀번호를 바꿨다면 `setup`을 다시 실행하세요.
+연결하면 실행 파일을 홈 폴더의 `.hiworks-chatgpt-mcp`에 복사하므로 내려받은 폴더는 지워도 됩니다. 새 버전을 받았거나 비밀번호를 바꿨다면 다시 연결하세요.
 
 ## 메일 보내기와 예약
 
@@ -178,9 +165,21 @@ python3 -m unittest discover -s tests
 
 앱 등록, 저장된 비밀번호, 예약 작업을 지웁니다. 대기 중인 예약은 취소됩니다.
 
+GPT에게 이 폴더에서 "하이웍스 연결 해제해줘"라고 하거나 직접 실행합니다.
+
+macOS:
+
 ```bash
-python3 hiworks_mail_mcp.py logout --user me@example.com
+sh connect.command logout --user me@example.com
 ```
+
+Windows:
+
+```bash
+connect.cmd logout --user me@example.com
+```
+
+그다음 홈 폴더의 `.hiworks-chatgpt-mcp`를 지우면 모두 삭제됩니다.
 
 ## 라이선스
 
