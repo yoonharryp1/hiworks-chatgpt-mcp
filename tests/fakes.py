@@ -62,7 +62,8 @@ class _POP3(socketserver.StreamRequestHandler):
             elif name == "UIDL":
                 block(b"\r\n".join(b"%d uid-%d" % (i, i) for i in range(1, len(mails) + 1)))
             elif name == "TOP":
-                block(mails[int(args[0]) - 1].split(b"\r\n\r\n")[0] + b"\r\n")
+                head, _, body = mails[int(args[0]) - 1].partition(b"\r\n\r\n")
+                block(b"\r\n".join([head, b"", *body.split(b"\r\n")[:int(args[1])]]))
             elif name == "RETR":
                 block(mails[int(args[0]) - 1])
             elif name == "QUIT":

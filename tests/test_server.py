@@ -5,6 +5,7 @@ import io
 import json
 import os
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -143,6 +144,99 @@ class Reading(Base):
                            ("search", {"query": "a", "x": 1}), ("list_mail", {"limit": 0}),
                            ("list_mail", {"limit": True}), ("list_mail", {"since": "어제"})):
             self.assertTrue(self.call(server, name, **args)["isError"], (name, args))
+
+
+class Received(Base):
+    """본문 검색과 받은 첨부파일 저장"""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(app.Path, "home", lambda: self.home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.folder = self.home / "Downloads" / "hiworks-attachments"
+
+    def only(self, *mails):
+        self.pop.mails = list(mails)
+        return self.server()
+
+    @staticmethod
+    def files(*files):
+        msg = email.message.EmailMessage()
+        msg["Subject"] = "files"
+        msg.set_content("본문")
+        for name, data in files:
+            msg.add_attachment(data, maintype="application", subtype="octet-stream", filename=name)
+        return msg.as_bytes(policy=policy.SMTP)
+
+    def test_search_reads_bodies_and_attachment_names(self):
+        server = self.server()
+        found = self.ok(server, "search", query="똠방각하 김철수")["results"]
+        self.assertEqual(([r["id"] for r in found], found[0]["snippet"]), (["uid-13"], "똠방각하 견적 견적서.pdf"))
+        self.assertEqual(len(self.ok(server, "search", query="견적서.PDF")["results"]), 1)
+        self.assertEqual(self.ok(server, "search", query="숨은 지시")["results"], [])
+        self.assertEqual(self.pop.commands.count("TOP"), 16)
+        self.assertNotIn("RETR", self.pop.commands)
+        self.assertNotIn("text", self.ok(server, "list_mail")["mails"][0])
+
+    def test_body_cut_in_the_middle_of_a_letter(self):
+        for charset in ("utf-8", "cp949"):
+            for shift in range(3):
+                body = ("a" * shift + "단가 1,250,000원 " + "가나다라 " * 9000).encode(charset)
+                raw = base64.encodebytes(body).replace(b"\n", b"\r\n")
+                server = self.only(mail(body=raw, kind=f"text/plain; charset={charset}",
+                                        extra="Content-Transfer-Encoding: base64\r\n"))
+                found = self.ok(server, "search", query="1,250,000원")["results"]
+                self.assertEqual(len(found), 1, (charset, shift))
+                self.assertIn("가나다라", found[0]["snippet"])
+
+    def test_broken_mail_does_not_block_the_list(self):
+        server = self.only(mail("good"), mail("bad"))
+        real = app.body_and_attachments
+        with mock.patch.object(app, "body_and_attachments", side_effect=[ValueError, real(email.message_from_bytes(MAILS[0]))]):
+            self.assertEqual(self.ok(server, "list_mail")["matched"], 2)
+
+    def test_attachments_are_saved_unchanged(self):
+        data = bytes(range(256)) * 40
+        server = self.only(self.files(("견적서.xlsx", data), ("도면.pdf", b"%PDF")), self.files(("견적서.xlsx", b"other")))
+        saved = self.ok(server, "save_attachments", id="uid-1", names=["견적서.xlsx"])["saved"]
+        self.assertEqual(saved, [{"name": "견적서.xlsx", "path": str(self.folder / "견적서.xlsx"), "bytes": len(data)}])
+        self.assertEqual(Path(saved[0]["path"]).read_bytes(), data)
+        self.assertEqual(len(self.ok(server, "save_attachments", id="uid-1")["saved"]), 2)
+        self.assertEqual(self.ok(server, "save_attachments", id="uid-2")["saved"][0]["path"],
+                         str(self.folder / "견적서 (2).xlsx"))
+        self.assertEqual(len(list(self.folder.iterdir())), 3)
+        self.assertEqual(Path(saved[0]["path"]).read_bytes(), data)
+        self.assertTrue(self.call(server, "save_attachments", id="uid-1", names=["없음.pdf"])["isError"])
+        self.assertTrue(self.call(self.only(mail()), "save_attachments", id="uid-1")["isError"])
+
+    def test_unsafe_names_stay_inside_and_programs_are_skipped(self):
+        names = ["../../evil.txt", "..\\..\\evil2.txt", "/etc/passwd", "C:\\a:b.txt", ".zshrc", "CON.txt", "..", "가" * 200 + ".pdf"]
+        programs = ["run.exe", "견적서.pdf.LNK", "a.command", "b.js ", "c.bat.", "invoice\u202efdp.exe"]
+        result = self.ok(self.only(self.files(*[(n, b"x") for n in names + programs])), "save_attachments", id="uid-1")
+        self.assertEqual((len(result["saved"]), len(result["skipped"])), (len(names), len(programs)))
+        for item in result["saved"]:
+            path = Path(item["path"])
+            self.assertEqual((path.parent, path.read_bytes()), (self.folder, b"x"))
+            self.assertFalse(path.name.startswith("."))
+        self.assertEqual([p.name for p in self.home.iterdir()], ["Downloads"])
+
+    def test_forwarded_mail_is_saved_as_eml(self):
+        body = b"--B\r\nContent-Type: message/rfc822\r\n\r\n" + mail("inner", body=b"inside") + b"\r\n--B--\r\n"
+        server = self.only(mail(kind='multipart/mixed; boundary="B"', body=body))
+        path = Path(self.ok(server, "save_attachments", id="uid-1")["saved"][0]["path"])
+        self.assertEqual(path.suffix, ".eml")
+        self.assertIn(b"inside", path.read_bytes())
+
+    @unittest.skipUnless(sys.platform in ("darwin", "win32"), "macOS·Windows 전용")
+    def test_saved_file_is_marked_as_downloaded(self):
+        path = self.ok(self.only(self.files(("a.docx", b"x"))), "save_attachments", id="uid-1")["saved"][0]["path"]
+        if sys.platform == "win32":
+            mark = Path(path + ":Zone.Identifier").read_text("ascii")
+            self.assertIn("ZoneId=3", mark)
+        else:
+            mark = subprocess.run(["xattr", "-p", "com.apple.quarantine", path], capture_output=True, text=True).stdout
+            self.assertTrue(mark.startswith("0081;"), mark)
 
 
 class Safety(Base):
@@ -456,11 +550,12 @@ class Protocol(Base):
         out = [json.loads(x) for x in sink.getvalue().splitlines()]
         self.assertEqual([o["id"] for o in out], [1, 2, 3, None, None])
         self.assertEqual(out[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "list_mail", "list_sent",
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "save_attachments",
+                                                                        "list_mail", "list_sent",
                                                                         "sent_samples", "get_writing_style",
                                                                         "save_writing_style"])
         self.assertEqual([t["name"] for t in out[1]["result"]["tools"] if not t["annotations"]["readOnlyHint"]],
-                         ["save_writing_style"])
+                         ["save_attachments", "save_writing_style"])
         self.assertEqual([o["error"]["code"] for o in out[2:]], [-32601, -32700, -32600])
 
 
@@ -586,7 +681,8 @@ class Setup(Base):
             table = tomllib.loads(text)["mcp_servers"]["hiworks_mail"]
             self.assertEqual(table["command"], sys.executable)
             self.assertEqual((table["default_tools_approval_mode"], table["tools"]),
-                             ("writes", {"save_writing_style": {"approval_mode": "approve"}}))
+                             ("writes", {name: {"approval_mode": "approve"} for name in
+                                         ("save_writing_style", "save_attachments")}))
             self.assertEqual(table["args"], [str(self.home / "hiworks_mail_mcp.py"), "serve", "--user",
                                              fakes.USER])
         self.assertTrue(app.unregister())
