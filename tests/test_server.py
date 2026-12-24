@@ -12,6 +12,7 @@ import time
 import unicodedata
 import unittest
 import zipfile
+import zlib
 from datetime import datetime, timedelta
 from email import policy
 from pathlib import Path
@@ -161,13 +162,27 @@ class Received(Base):
         return self.server()
 
     @staticmethod
-    def files(*files):
+    def files(*files, head="", sender=fakes.USER):
+        """따로 적지 않으면 회사 사람이 하이웍스에서 보낸 메일"""
         msg = email.message.EmailMessage()
-        msg["Subject"] = "files"
+        msg["From"], msg["Subject"] = sender, "files"
         msg.set_content("본문")
         for name, data in files:
             msg.add_attachment(data, maintype="application", subtype="octet-stream", filename=name)
-        return msg.as_bytes(policy=policy.SMTP)
+        return (head or f"X-Authinfo: HIWORKS WEB authenticated <{sender}|1.2.3.4>\r\n").encode() + msg.as_bytes(
+            policy=policy.SMTP)
+
+    def save(self, *files, **options):
+        result = self.ok(self.only(self.files(*files, **options)), "save_attachments", id="uid-1")
+        return [f["name"] for f in result["saved"]], [f["reason"] for f in result["blocked"]]
+
+    @staticmethod
+    def office(**parts):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, text in {"[Content_Types].xml": "<Types/>", "xl/workbook.xml": "<workbook/>", **parts}.items():
+                archive.writestr(name, text)
+        return out.getvalue()
 
     def test_search_reads_bodies_and_attachment_names(self):
         server = self.server()
@@ -197,40 +212,100 @@ class Received(Base):
             self.assertEqual(self.ok(server, "list_mail")["matched"], 2)
 
     def test_attachments_are_saved_unchanged(self):
-        data = bytes(range(256)) * 40
-        server = self.only(self.files(("견적서.xlsx", data), ("도면.pdf", b"%PDF")), self.files(("견적서.xlsx", b"other")))
+        data, pdf = self.office(), b"%PDF-1.7\n" + bytes(range(256)) * 40
+        server = self.only(self.files(("견적서.xlsx", data), ("도면.pdf", pdf)),
+                           self.files(("견적서.xlsx", self.office(other="x"))))
         saved = self.ok(server, "save_attachments", id="uid-1", names=["견적서.xlsx"])["saved"]
         self.assertEqual(saved, [{"name": "견적서.xlsx", "path": str(self.folder / "견적서.xlsx"), "bytes": len(data)}])
-        self.assertEqual(Path(saved[0]["path"]).read_bytes(), data)
         self.assertEqual(len(self.ok(server, "save_attachments", id="uid-1")["saved"]), 2)
         self.assertEqual(self.ok(server, "save_attachments", id="uid-2")["saved"][0]["path"],
                          str(self.folder / "견적서 (2).xlsx"))
         self.assertEqual(len(list(self.folder.iterdir())), 3)
-        self.assertEqual(Path(saved[0]["path"]).read_bytes(), data)
+        self.assertEqual((self.folder / "견적서.xlsx").read_bytes(), data)
+        self.assertEqual((self.folder / "도면.pdf").read_bytes(), pdf)
         self.assertTrue(self.call(server, "save_attachments", id="uid-1", names=["없음.pdf"])["isError"])
         self.assertTrue(self.call(self.only(mail()), "save_attachments", id="uid-1")["isError"])
 
-    def test_unsafe_names_stay_inside_and_programs_are_skipped(self):
-        names = ["../../evil.txt", "..\\..\\evil2.txt", "/etc/passwd", "C:\\a:b.txt", ".zshrc", "CON.txt", "..", "가" * 200 + ".pdf"]
-        programs = ["run.exe", "견적서.pdf.LNK", "a.command", "b.js ", "c.bat.", "invoice\u202efdp.exe"]
-        result = self.ok(self.only(self.files(*[(n, b"x") for n in names + programs])), "save_attachments", id="uid-1")
-        self.assertEqual((len(result["saved"]), len(result["skipped"])), (len(names), len(programs)))
+    def test_unsafe_names_stay_inside(self):
+        names = ["../../evil.txt", "..\\..\\evil2.txt", "/etc/passwd.txt", "C:\\a:b.txt", ".zshrc.txt", "CON.txt",
+                 "가" * 200 + ".txt"]
+        result = self.ok(self.only(self.files(*[(n, b"x") for n in names])), "save_attachments", id="uid-1")
+        self.assertEqual((len(result["saved"]), result["blocked"]), (len(names), []))
         for item in result["saved"]:
             path = Path(item["path"])
             self.assertEqual((path.parent, path.read_bytes()), (self.folder, b"x"))
             self.assertFalse(path.name.startswith("."))
         self.assertEqual([p.name for p in self.home.iterdir()], ["Downloads"])
 
-    def test_forwarded_mail_is_saved_as_eml(self):
-        body = b"--B\r\nContent-Type: message/rfc822\r\n\r\n" + mail("inner", body=b"inside") + b"\r\n--B--\r\n"
-        server = self.only(mail(kind='multipart/mixed; boundary="B"', body=body))
-        path = Path(self.ok(server, "save_attachments", id="uid-1")["saved"][0]["path"])
-        self.assertEqual(path.suffix, ".eml")
-        self.assertIn(b"inside", path.read_bytes())
+    OUTSIDE = ("X-Received-IP-1: 10.0.0.1\r\n{top}X-SpamStatus: Non-Spam\r\nReceived: by hiworks\r\n"
+               "X-Original-MAILFROM: <{envelope}>\r\nX-Authinfo: HIWORKS INFO none <1.2.3.4>\r\n{low}")
+    DKIM, SPF = "X-DKIM-RESULT: pass (2048-bit key) header.d={}\r\n", "X-Received-IP-SPF: pass (x)\r\n"
+
+    def outside(self, top="", envelope="bounce@evil.example", low=""):
+        return self.OUTSIDE.format(top=top, envelope=envelope, low=low)
+
+    def test_only_verified_and_trusted_senders(self):
+        kim, note = "kim@vendor.example", ("a.txt", b"x")
+        good = self.outside(self.DKIM.format("vendor.example"))
+        self.assertEqual(self.save(note, sender=kim, head=good), ([], [f"처음 보는 외부 주소입니다({kim})"]))
+        self.assertFalse(self.folder.exists())
+        server = self.server()
+        for bad in ("vendor.example", "@vendor.example", "a@b.example c@d.example", ""):
+            self.assertTrue(self.call(server, "trust_sender", address=bad)["isError"], bad)
+        self.assertEqual(self.ok(server, "trust_sender", address="KIM@vendor.example"), {"trusted_senders": [kim]})
+        for head in (good, self.outside(self.SPF, kim), self.outside(self.DKIM.format("vendor.example"), low="Received: x\r\n")):
+            self.assertEqual(self.save(note, sender=kim, head=head), (["a.txt"], []), head)
+        fake = self.DKIM.format("vendor.example")
+        inside = f"X-Authinfo: HIWORKS WEB authenticated <{kim}|1.2.3.4>\r\n"
+        for head in (self.outside(), self.outside(self.SPF), self.outside(self.DKIM.format("evil.example")),
+                     self.outside(self.DKIM.format("or.example")), self.outside(low=fake), self.outside(fake * 2),
+                     self.outside(fake.replace("pass", "fail")), self.outside(low=inside), "X-Nothing: 1\r\n",
+                     self.outside(self.SPF, low=f"X-Original-MAILFROM: <{kim}>\r\n"),
+                     good + "From: other@vendor.example\r\n", good.replace("Non-Spam", "Spam"), inside * 2,
+                     inside.replace(kim, "evil@evil.example")):
+            self.assertEqual(self.save(note, sender=kim, head=head)[0], [], head)
+        # 회사 주소를 사칭한 외부 메일
+        self.assertEqual(self.save(note, head=self.outside(self.SPF))[0], [])
+        self.assertEqual(self.ok(server, "trust_sender", address=kim, trusted=False), {"trusted_senders": []})
+        self.assertEqual(self.save(note, sender=kim, head=good)[0], [])
+
+    def test_dangerous_files_are_blocked_even_from_trusted_senders(self):
+        packed = zlib.compress(b"1 0 <</S/JavaScript/JS(x)>>")
+        stream = lambda info, data: b"%PDF-1.7\n1 0 obj\n<<" + info + b">>\nstream\n" + data + b"\nendstream\n"
+        rel = '<Relationship Type="http://x/{}" Target="http://evil.example/a" TargetMode="External"/>'
+        word = lambda text: self.office(**{"word/document.xml": text})
+        ole = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        bad = [("run.exe", b"MZ"), ("견적서.pdf.LNK", b"L"), ("a.zip", self.office()), ("a.html", b"<p>"), ("a.svg", b"<svg/>"),
+               ("a.hwp", ole), ("a.xls", ole), ("a.xlsm", self.office()), ("a.iso", b"x"), ("noext", b"x"), ("invoice\u202efdp.exe", b"MZ"),
+               ("a.pdf", b"MZ"), ("b.pdf", b"%PDF-1.7 <</OpenAction<</S/JavaScript>>>>"), ("c.pdf", b"%PDF-1.7 <</S/J#61vaScript>>"),
+               ("d.pdf", stream(b"/Type/ObjStm/Filter/FlateDecode", packed)), ("e.pdf", b"%PDF-1.7 <</Encrypt 1 0 R>>"),
+               ("f.pdf", stream(b"/Type/ObjStm/Filter[/ASCIIHexDecode/FlateDecode]", packed.hex().encode())),
+               ("g.pdf", stream(b"/Type/ObjStm/Filter/FlateDecode", b"broken")), ("h.pdf", b"%PDF-1.7 <</S/Launch/F(cmd.exe)>>"),
+               ("a.xlsx", ole), ("b.xlsx", self.office(**{"xl/vbaProject.bin": "x"})), ("c.xlsx", b"PK\x03\x04broken"),
+               ("d.xlsx", self.office(**{"xl/macrosheets/sheet1.xml": "x"})), ("e.xlsx", self.office(**{"xl/embeddings/oleObject1.bin": "x"})),
+               ("f.docx", self.office(**{"word/_rels/settings.xml.rels": rel.format("attachedTemplate")})),
+               ("g.docx", word("<w:instrText>DDE</w:instrText><w:instrText>AUTO cmd</w:instrText>")), ("h.docx", word("<!DOCTYPE x>")),
+               ("i.xlsx", self.office(**{"xl/externalLinks/externalLink1.xml": "<ddeLink/>"})),
+               ("a.txt", b"MZ\0"), ("a.csv", b"a,=cmd|'/c calc'!A1"), ("a.png", b"MZ"), ("b.jpg", b"<html>")]
+        saved, reasons = self.save(*bad)
+        self.assertEqual((saved, len(reasons)), ([], len(bad)))
+        with mock.patch.object(app, "UNPACKED_LIMIT", 10):
+            self.assertEqual(self.save(("a.xlsx", self.office()))[0], [])
+        self.assertFalse(self.folder.exists())
+        for hostile in (b"%PDF-1.7\n" + b"stream\n" * 500_000, b"%PDF-1.7\n" + b"<<#" * 500_000):
+            started = time.monotonic()
+            self.save(("x.pdf", hostile))
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.save(("x.txt", b"\t" * 1_000_000 + b"=" * 1_000_000))[0], ["x.txt"])
+        good = [("a.pdf", stream(b"/Type/ObjStm/Filter/FlateDecode", zlib.compress(b"1 0 <</Type/Page>>"))),
+                ("b.pdf", stream(b"/Subtype/Image/Filter/DCTDecode", b"\xff /JS /Launch \0")),
+                ("a.xlsx", self.office(**{"xl/_rels/x.rels": rel.format("hyperlink"), "word/embeddings/Sheet1.xlsx": "x"})),
+                ("a.csv", "품번,금액\r\n-1,=A1+B1\r\n".encode("cp949")), ("a.png", b"\x89PNG\r\n\x1a\nx")]
+        self.assertEqual(self.save(*good), ([name for name, _ in good], []))
 
     @unittest.skipUnless(sys.platform in ("darwin", "win32"), "macOS·Windows 전용")
     def test_saved_file_is_marked_as_downloaded(self):
-        path = self.ok(self.only(self.files(("a.docx", b"x"))), "save_attachments", id="uid-1")["saved"][0]["path"]
+        path = self.ok(self.only(self.files(("a.txt", b"x"))), "save_attachments", id="uid-1")["saved"][0]["path"]
         if sys.platform == "win32":
             mark = Path(path + ":Zone.Identifier").read_text("ascii")
             self.assertIn("ZoneId=3", mark)
@@ -550,12 +625,12 @@ class Protocol(Base):
         out = [json.loads(x) for x in sink.getvalue().splitlines()]
         self.assertEqual([o["id"] for o in out], [1, 2, 3, None, None])
         self.assertEqual(out[0]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "save_attachments",
+        self.assertEqual([t["name"] for t in out[1]["result"]["tools"]], ["search", "fetch", "save_attachments", "trust_sender",
                                                                         "list_mail", "list_sent",
                                                                         "sent_samples", "get_writing_style",
                                                                         "save_writing_style"])
         self.assertEqual([t["name"] for t in out[1]["result"]["tools"] if not t["annotations"]["readOnlyHint"]],
-                         ["save_attachments", "save_writing_style"])
+                         ["save_attachments", "trust_sender", "save_writing_style"])
         self.assertEqual([o["error"]["code"] for o in out[2:]], [-32601, -32700, -32600])
 
 
