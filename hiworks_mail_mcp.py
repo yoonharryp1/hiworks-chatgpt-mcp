@@ -237,7 +237,7 @@ class Mailbox:
     def __init__(self, user: str, password: str, scan_limit: int = 500):
         self.user, self._password, self.scan_limit = user, password, scan_limit
         self.cache: dict[str, dict] = {}  # 메모리에만 둔다.
-        self.texts: dict[str, str] = {}   # 검색용 본문 앞부분과 첨부파일 이름. 역시 메모리에만 둔다.
+        self.texts: dict[str, str] = {}   # 검색용 본문 앞부분과 그 안에 보이는 첨부파일 이름. 역시 메모리에만 둔다.
 
     def _open(self) -> poplib.POP3_SSL:
         try:
@@ -877,9 +877,9 @@ SCANNED = {"scanned": {**INT, "description": "확인한 최근 메일 수"},
 
 SEARCH = {
     "name": "search", "title": "메일 검색", "annotations": READ,
-    "description": "하이웍스 받은 메일함의 최근 메일에서 제목·본문·보낸 사람·받는 사람·첨부파일 이름을 검색한다. "
+    "description": "하이웍스 받은 메일함의 최근 메일에서 제목·본문·보낸 사람·받는 사람·첫 첨부파일 이름을 검색한다. "
                    "띄어 쓴 단어가 모두 들어간 메일만 나오므로 품번이나 금액 같은 핵심 단어만 적는다. snippet은 검색어 "
-                   "주변의 본문이다. 아주 긴 메일의 뒷부분과 첨부파일 내용은 검색하지 않고, scanned가 total보다 작으면 "
+                   "주변의 본문이다. 아주 긴 메일의 뒷부분, 둘째부터의 첨부파일 이름, 첨부파일 내용은 찾지 못할 수 있고, scanned가 total보다 작으면 "
                    "오래된 메일은 확인하지 못한 것이다. " + UNTRUSTED,
     "inputSchema": obj({"query": {**STR, "description": "검색어"}}, ["query"]),
     "outputSchema": obj({"results": {"type": "array", "items": obj(
